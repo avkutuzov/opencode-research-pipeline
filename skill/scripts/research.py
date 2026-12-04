@@ -34,6 +34,14 @@ from pathlib import Path
 HOME = Path.home()
 AUTH_DB = HOME / ".local" / "share" / "opencode" / "opencode.db"
 
+# Консоль Windows может быть cp1251: ₽/кириллица падают на print. Форсируем UTF-8.
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, "reconfigure"):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 # --------------------------------------------------------------- конфигурация
 
 DEFAULT_CONFIG = {
@@ -44,6 +52,7 @@ DEFAULT_CONFIG = {
     "generator": {"model": "z-ai/glm-5.3-flash", "temperature": 0.9},
     "runner": {"model": "z-ai/glm-5.3-flash", "temperature": 0.25, "max_tokens": 1200},
     "judge": {"model": "kimi-k3.1-pro", "temperature": 0.1, "max_tokens": 3000},
+    "reporter": {"model": "kimi-k3.1-pro", "temperature": 0.3, "max_tokens": 8000},
     "prices": {  # руб за 1М токенов [input, output]
         "z-ai/glm-5.3-flash": [18, 60],
         "kimi-k3.1-pro": [240, 1201],
@@ -284,7 +293,7 @@ def check_budget(state: dict, spend: float, est: float = 0.05) -> None:
 def total_spend(study: Path) -> float:
     s = 0.0
     for name, field in (("gen.json", "cost_total_rub"), ("runs.jsonl", "cost_rub"),
-                        ("judge.jsonl", "cost_rub")):
+                        ("judge.jsonl", "cost_rub"), ("report.json", "cost_rub")):
         p = study / name
         if not p.exists():
             continue
@@ -413,6 +422,11 @@ def cmd_init(args) -> None:
             "model": judge_model,
             "temperature": args.judge_temperature if args.judge_temperature is not None else CFG["judge"]["temperature"],
             "max_tokens": args.judge_max_tokens or CFG["judge"]["max_tokens"],
+        },
+        "reporter": {
+            "model": args.reporter or CFG["reporter"]["model"],
+            "temperature": args.reporter_temperature if args.reporter_temperature is not None else CFG["reporter"]["temperature"],
+            "max_tokens": args.reporter_max_tokens or CFG["reporter"]["max_tokens"],
         },
         "prices": prices,
         "max_attempts": args.max_attempts or CFG["max_attempts"],
@@ -690,11 +704,66 @@ def cmd_report(args) -> None:
         md.append(f"- {k}: {len(v)} {v if len(v) <= 10 else ''}")
     md += ["", f"## Бюджет: {stats['total_spend_rub']} ₽ из {state['budget_rub']} ₽ "
                f"(генерация {gen.get('cost_total_rub')} ₽, судья {stats['judge_cost_rub']} ₽)",
-           f"Судья-сбои (стоп-бак): {stats['judge_failures']}", "",
-           "## Выводы", "", "<заполняет агент/человек: интерпретация с учётом n и порога шума>", ""]
+           f"Судья-сбои (стоп-бак): {stats['judge_failures']}"]
+
+    # Репортёр: подытоживает задачу после судьи (цель -> метод -> цифры -> выводы).
+    rcfg = state.get("reporter") or CFG.get("reporter") or {}
+    conclusion, rep_used, rep_reason, rep_info = None, False, None, None
+    if not rcfg.get("model"):
+        rep_reason = "репортёр не задан"
+    elif not judged:
+        rep_reason = "нет вердиктов судьи"
+    else:
+        try:
+            key = resolve_key()
+            mt = int(rcfg.get("max_tokens", 8000))
+            for attempt in (1, 2):
+                r = chat(key, rcfg["model"],
+                         [{"role": "system", "content": REPORTER_SYSTEM},
+                          {"role": "user", "content": reporter_input(
+                              state, read_text(study / "spec.md"),
+                              load_json(study / "arms.json"), stats, judged)}],
+                         temperature=rcfg.get("temperature", 0.3),
+                         max_tokens=mt)
+                usage = r.get("usage") or {}
+                rep_info = {
+                    "model": rcfg["model"],
+                    "tokens_in": tok(usage, "prompt_tokens", "input_tokens"),
+                    "tokens_out": answer_tokens(usage),
+                    "reasoning_len": r.get("reasoning_len", 0),
+                    "cost_rub": round(cost_rub(state["prices"], rcfg["model"], usage), 4),
+                    "latency_ms": r.get("latency_ms"),
+                    "attempts": attempt,
+                }
+                conclusion = (r.get("text") or "").strip()
+                if conclusion or mt >= 12000:
+                    break
+                # reasoning-модель могла израсходовать лимит на размышления: удваиваем и повторяем
+                mt = min(12000, mt * 2)
+            rep_used = bool(conclusion)
+            if not rep_used:
+                rep_reason = ("пустой ответ репортёра (reasoning съел лимит? "
+                              "увеличьте reporter.max_tokens)")
+        except SystemExit:
+            rep_reason = "ключ не найден"
+        except Exception as e:
+            rep_reason = str(e)[:160]
+    (study / "report.json").write_text(json.dumps(
+        {"ts": time.time(), "used": rep_used, "reason": rep_reason,
+         **(rep_info or {})},
+        ensure_ascii=False, indent=2), encoding="utf-8")
+    if rep_used:
+        log(f"reporter: итоги написаны ({rep_info['model']}, "
+            f"{rep_info['tokens_in']}/{rep_info['tokens_out']}t, {rep_info['cost_rub']} ₽)")
+    else:
+        log(f"reporter: пропущен ({rep_reason}) — раздел итогов оставлен шаблонным")
+    md += ["", conclusion if conclusion else "## Выводы"]
+    if not conclusion:
+        md += ["", "<заполняет агент/человек: интерпретация с учётом n и порога шума>"]
+    md += [""]
     (study / "report.md").write_text("\n".join(md), encoding="utf-8")
     log(json.dumps(stats, ensure_ascii=False, indent=1))
-    log(f"\nreport.md и stats.json записаны в {study}")
+    log(f"\nreport.md, stats.json, report.json записаны в {study}")
 
 
 def cmd_status(args) -> None:
@@ -721,6 +790,7 @@ def cmd_status(args) -> None:
         "spend_rub": round(spend, 2), "budget_rub": state["budget_rub"],
         "budget_left_rub": round(state["budget_rub"] - spend, 2),
         "runner": state["runner"]["model"], "judge": state["judge"]["model"],
+        "reporter": (state.get("reporter") or CFG.get("reporter") or {}).get("model"),
         "config_source": CFG_SOURCES.get("user_config"),
     }
     if args.json:
@@ -748,6 +818,18 @@ def cmd_config(args) -> None:
         "effective": CFG,
     }
     log(json.dumps(out, ensure_ascii=False, indent=1))
+
+
+def cmd_models(args) -> None:
+    """Каталог моделей провайдера конвейера (GET /models). Ключ не печатается."""
+    key = resolve_key()
+    try:
+        data = api("/models", key).get("data", [])
+    except Exception as e:
+        sys.exit(f"Не удалось получить каталог моделей ({CFG['base_url']}/models): {str(e)[:160]}")
+    ids = sorted(m.get("id", "") for m in data if m.get("id"))
+    log(json.dumps({"base_url": CFG["base_url"], "count": len(ids), "models": ids,
+                    "known_prices_rub": CFG["prices"]}, ensure_ascii=False, indent=1))
 
 
 # ---------------------------------------------------------------- prompts
@@ -788,6 +870,39 @@ JUDGE_SYSTEM = """Ты — строгий независимый судья от
 не угадывай намерения. Ответ — СТРОГО один JSON-объект без markdown."""
 
 
+REPORTER_SYSTEM = """Ты — аналитик, подводящий итоги завершённого исследования LLM. Тебе даны спецификация задачи,
+руки сравнения, статистика и типичные замечания судьи. Напиши раздел «Подведение итогов» на русском языке.
+Правила: опирайся ТОЛЬКО на переданные данные; не выдумывай числа — цифры бери из статистики как есть;
+учитывай размер выборки (при малых n разница <10 п.п. — шум); отдельно отметь ограничения и что исследовать дальше.
+Структура: цель задачи; метод (кто генерировал, исполнял, судил — одной строкой); ключевые результаты (главные цифры);
+вывод; ограничения; рекомендации. Верни ЧИСТЫЙ markdown: начни строкой "## Подведение итогов", без заголовка первого
+уровня, без мета-комментариев о себе."""
+
+
+def reporter_input(state: dict, spec: str, arms_def: list, stats: dict, judged: list) -> str:
+    issues, seen = [], set()
+    for j in judged:
+        for s in ((j.get("verdict") or {}).get("issues") or []):
+            if isinstance(s, str) and s.strip():
+                k = s.strip().lower()
+                if k not in seen:
+                    seen.add(k)
+                    issues.append(s.strip())
+    spec = (spec or "").strip()
+    if len(spec) > 6000:
+        spec = spec[:6000] + "\n…(обрезано для экономии контекста)"
+    issues_str = "\n".join("- " + s for s in issues[:30]) or "- (не зафиксировано)"
+    return (
+        "СПЕЦИФИКАЦИЯ ЗАДАЧИ:\n<SPEC>\n" + spec + "\n</SPEC>\n\n"
+        + "РУКИ СРАВНЕНИЯ: " + json.dumps(arms_def, ensure_ascii=False)[:800] + "\n"
+        + f"Генератор кейсов: {state['generator']['model']}; "
+        + f"исполнитель: {state['runner']['model']}; судья (слепой): {state['judge']['model']}\n\n"
+        + "СТАТИСТИКА (stats.json):\n" + json.dumps(stats, ensure_ascii=False, indent=1) + "\n\n"
+        + "ТИПИЧНЫЕ ЗАМЕЧАНИЯ СУДЬИ (уникальные, до 30):\n" + issues_str + "\n\n"
+        + "Напиши раздел «Подведение итогов» задачи согласно системной инструкции."
+    )
+
+
 # ---------------------------------------------------------------- cli
 
 def main() -> None:
@@ -809,6 +924,9 @@ def main() -> None:
     p.add_argument("--judge-price", default="")
     p.add_argument("--judge-temperature", type=float, default=None)
     p.add_argument("--judge-max-tokens", type=int, default=0)
+    p.add_argument("--reporter", default="")
+    p.add_argument("--reporter-temperature", type=float, default=None)
+    p.add_argument("--reporter-max-tokens", type=int, default=0)
     p.add_argument("--gen-model", default="")
     p.add_argument("--gen-temperature", type=float, default=None)
     p.add_argument("--run-model", default="")
@@ -832,6 +950,9 @@ def main() -> None:
 
     p = sub.add_parser("config", help="показать эффективный конфиг и источник ключа")
     p.set_defaults(fn=cmd_config)
+
+    p = sub.add_parser("models", help="каталог моделей провайдера (для выбора ролей)")
+    p.set_defaults(fn=cmd_models)
 
     args = ap.parse_args()
     args.fn(args)
