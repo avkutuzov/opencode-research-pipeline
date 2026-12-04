@@ -7,6 +7,7 @@
     ".": "./plugin/index.ts"
   },
   "files": [
+    "install.py",
     "plugin",
     "skill",
     "config",
