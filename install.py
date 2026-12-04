@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Установщик opencode-research-pipeline: скилл + плагин в opencode.json + выбор моделей ролей.
 
 Запуск из репозитория или из npm-кэша (пакет самодостаточен):
@@ -35,7 +35,7 @@ for _s in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-PKG_VERSION = "1.1.0"
+PKG_VERSION = "1.1.1"
 PACKAGE = "opencode-research-pipeline"
 PLUGIN_SPEC = f"{PACKAGE}@^{PKG_VERSION}"
 
@@ -240,7 +240,13 @@ def price_str(mid: str, known: dict, cost: dict) -> str:
 def pick_model(role: str, title: str, current: str, catalog: list[dict], known: dict) -> str:
     print(f"\n=== {role} — {title}")
     print(f"Текущая (Enter — оставить): {current}")
-    shown = catalog[:12]
+    # полезное первым: модели с известной ценой, потом остальные (без дублей)
+    suggestions = [m for m in catalog if m["id"] in known]
+    suggestions += [m for m in catalog if m["id"] not in known]
+    seen: set = set()
+    suggestions = [m for m in suggestions
+                   if not (m["id"] in seen or seen.add(m["id"]))][:15]
+    shown = suggestions or catalog[:12]
     while True:
         for i, m in enumerate(shown, 1):
             print(f" {i:2}) {m['id']:<42} {str(m.get('name'))[:26]:<26} "
@@ -251,7 +257,7 @@ def pick_model(role: str, title: str, current: str, catalog: list[dict], known: 
         if raw.startswith("/"):
             f = raw[1:].lower()
             shown = [m for m in catalog
-                     if f in m["id"].lower() or f in str(m.get("name", "")).lower()][:15] or catalog[:12]
+                     if f in m["id"].lower() or f in str(m.get("name", "")).lower()][:15] or shown
             continue
         if raw.isdigit() and 1 <= int(raw) <= len(shown):
             return shown[int(raw) - 1]["id"]
@@ -369,8 +375,14 @@ def main() -> int:
         except (KeyboardInterrupt, EOFError):
             print(" - выбор моделей пропущен (прерван) — можно позже: /research-setup или python install.py")
     elif not args.no_wizard:
-        print(" - выбор моделей пропущен (неинтерактивный запуск): python install.py в терминале"
-              " или /research-setup в сессии opencode")
+        print(" - выбор моделей пропущен (неинтерактивный запуск).")
+        print("   АГЕНТ: настройку ролей нужно продолжить самому, не оставляя выбор пользователю:")
+        print("   1) вызови research.models — получишь реальные id моделей и цены;")
+        print("   2) для каждой роли (generator/runner/judge/reporter) предложи 3-5 кандидатов")
+        print("      инструментом question (id, цена, одна строка — почему подходит);")
+        print("   3) для моделей без цены спроси ₽/1М [input, output];")
+        print("   4) запиши выбор через research.setup и покажи итог роль -> модель -> цена.")
+        print("   (То же самое делает команда /research-setup в сессии.)")
 
     if not bad and args.verify and RESEARCH_PY.exists():
         import tempfile
