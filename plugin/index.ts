@@ -112,6 +112,21 @@ const WIZARD_PROMPT = `Ты проводишь интерактивный мас
 
 Ничего, кроме пользовательского конфига конвейера, не меняй. Ключи API не запрашивай и никуда не записывай.`
 
+const ORCHESTRATOR_PROMPT = `Ты дирижёр конвейера research-pipeline, а не исполнитель. Проводи задачу пользователя СТРОГО через конвейер - фазы выполняют настроенные роли-модели через API провайдера, твоя сессионная модель в прогон не входит.
+
+ШАГ 1 - состояние. Вызови research.status (study - каталог исследования; если его ещё нет - предложи slug и создай). Прочитай ~/.config/opencode/research-pipeline.json и покажи пользователю таблицу: роль -> модель -> цена; рядом - текущую модель сессии. Если роли не настроены - остановись и предложи /research-setup.
+
+ШАГ 2 - спека. Составь spec.md по задаче (цель, вопросы, руки/arms, метрика, рубрика судьи, n, бюджет). БЕЗ явного аппрува человека фазы не запускать.
+
+ШАГ 3 - фазы в порядке: probe -> init -> gen -> run -> judge -> report.
+- probe/gen/run/judge/report - ТОЛЬКО инструментом research.phase (он зовёт роли-модели провайдера); init не делает вызовов моделей - запусти scripts/research.py init из скилла.
+- ЗАПРЕЩЕНО: генерировать кейсы, выполнять прогоны, судить вердикты или писать выводы исследования своей сессионной моделью - её ответы не попадают в runs.jsonl/judge.jsonl и обесценивают измерение.
+- После каждой фазы вызови research.status и покажи счётчики и потраченное; чекпоинт - в work.md проекта.
+
+Бюджет проверяй перед каждой фазой (spend в status): превышение - стоп и вопрос пользователю. Интерпретация готовых цифр из статуса и отчёта - твоя работа, делай её после report.`
+
+const DISCIPLINE_RULE = `ЖЕЛЕЗНОЕ ПРАВИЛО research-pipeline: исследовательские задачи (провести исследование, сравнить модели/режимы, прогнать кейсы, батч-оценка) выполняются ТОЛЬКО через конвейер - фазы probe/gen/run/judge/report инструментами research.* или scripts/research.py, которые вызывают настроенные роли-модели по API провайдера. ЗАПРЕЩЕНО генерировать кейсы, делать прогоны, судить или писать итоги исследования своей сессионной моделью - её ответы не попадают в артефакты конвейера и обесценивают измерение. Команды: /research (провести исследование), /research-setup (выбор моделей ролей).`
+
 export default Plugin.define({
   id: "research-pipeline",
   async setup(ctx) {
@@ -119,7 +134,8 @@ export default Plugin.define({
     await ctx.tool.transform((editor) => {
       editor.namespace({
         name: "research",
-        description: "Research pipeline: статус и фазы конвейера (gen/run/judge/report), модели и настройка ролей",
+        description:
+          "Research pipeline: статус и фазы конвейера (gen/run/judge/report), модели и настройка ролей. Любая исследовательская задача выполняется ТОЛЬКО через этот namespace: фазы гоняют настроенные роли-модели через API провайдера, сессионная модель агента в прогон не попадает.",
       })
       editor.add({
         name: "status",
@@ -137,7 +153,7 @@ export default Plugin.define({
       editor.add({
         name: "phase",
         description:
-          "Запустить фазу конвейера: probe | gen | run | judge | report. Фазы идемпотентны; артефакты jsonl append-only. Фаза report после judge вызывает репортёра — он пишет раздел «Подведение итогов» задачи. После фазы вызвать research_status.",
+          "Запустить фазу конвейера: probe | gen | run | judge | report. Фаза сама вызывает настроенные роли-модели через API провайдера - сессионная модель агента в прогон не входит. ЗАПРЕЩЕНО заменять фазу своей работой в чате (генерация кейсов, прогоны, вердикты): такие ответы не попадают в артефакты. Фазы идемпотентны; артефакты jsonl append-only. Фаза report после judge вызывает репортёра. После фазы вызвать research_status.",
         input: {
           type: "object",
           properties: {
@@ -289,6 +305,19 @@ export default Plugin.define({
     })
     await ctx.command.transform((editor) => {
       editor.add({
+        name: "research",
+        description:
+          "Провести исследование строго через конвейер research-pipeline: фазы через research.phase, роли-модели из конфига (спека с аппрувом, потом probe -> init -> gen -> run -> judge -> report)",
+        execute: async ({ sessionID, prompt, delivery }) => {
+          const extra = prompt?.text?.trim()
+          await ctx.session.prompt({
+            sessionID,
+            delivery,
+            text: ORCHESTRATOR_PROMPT + (extra ? `\n\nЗадача: ${extra}` : ""),
+          })
+        },
+      })
+      editor.add({
         name: "research-setup",
         description:
           "Мастер research-pipeline: провести по выбору моделей ролей (generator/runner/judge/reporter) из доступных и записать конфиг",
@@ -301,6 +330,9 @@ export default Plugin.define({
           })
         },
       })
+    })
+    await ctx.session.hook("context", (event) => {
+      event.system.push({ type: "text", text: DISCIPLINE_RULE })
     })
   },
 })

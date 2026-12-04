@@ -9,7 +9,7 @@
 
 | Часть | Что | Где |
 |---|---|---|
-| Плагин | инструменты `research.*` (status/phase/models/setup) + команда `/research-setup` | `plugin/index.ts` |
+| Плагин | инструменты `research.*` (status/phase/models/setup) + команды `/research` (провести исследование) и `/research-setup` (выбор моделей ролей); хук дисциплины — правило «исследования только через конвейер» в системных инструкциях каждого хода | `plugin/index.ts` |
 | Скилл | методология исследований + шаблоны спеки/рубрики | `skill/SKILL.md`, `skill/references/` |
 | Скрипт | `research.py` — фазы probe/init/gen/run/judge/report/status/config, только stdlib | `skill/scripts/research.py` |
 
@@ -56,7 +56,7 @@ python install.py --dry-run  # план без изменений; --verify — 
 
 ```jsonc
 // opencode.json
-{ "plugins": [{ "package": "opencode-research-pipeline@^1.1.1" }] }
+{ "plugins": [{ "package": "opencode-research-pipeline@^1.1.2" }] }
 ```
 
 Выбор моделей ролей — команда **`/research-setup`** в opencode: для каждой роли
@@ -64,6 +64,13 @@ python install.py --dry-run  # план без изменений; --verify — 
 название/префикс (например `glm`, `kimi` — или «показать рекомендованные»), фильтрует по нему
 каталог и предлагает кандидатов именно этой роли; затем спрашивает цены и записывает
 пользовательский конфиг. Ручной путь — правка файла из раздела «Настройка».
+
+Запуск исследования — команда **`/research <задача>`**: агент работает дирижёром —
+показывает роли и модели, пишет спеку (аппрув человека), гонит фазы только через
+`research.phase` (probe → init → gen → run → judge → report) и интерпретирует готовые цифры.
+Сессионная модель агента в прогоны не попадает: фазы вызывают роли-модели сами, через API
+провайдера. Плагин дополнительно вшивает это правило в системные инструкции каждого хода
+(hook context), поэтому «поработать в чате вместо конвейера» — вне протокола.
 
 Скилл (методология для агента) — скопировать каталог `skill/` в `.opencode/skills/research-pipeline`
 проекта или в `~/.config/opencode/skills/research-pipeline` (глобально). На Windows удобно

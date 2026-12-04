@@ -35,7 +35,7 @@ for _s in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-PKG_VERSION = "1.1.1"
+PKG_VERSION = "1.1.2"
 PACKAGE = "opencode-research-pipeline"
 PLUGIN_SPEC = f"{PACKAGE}@^{PKG_VERSION}"
 
