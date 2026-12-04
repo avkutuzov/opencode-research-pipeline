@@ -1,0 +1,12 @@
+[
+  {
+    "id": "nothink",
+    "params": {}
+  },
+  {
+    "id": "think",
+    "params": {
+      "reasoning_effort": "high"
+    }
+  }
+]

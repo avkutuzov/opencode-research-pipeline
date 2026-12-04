@@ -1,0 +1,34 @@
+{
+  "slug": "pilot-thinking",
+  "created_ts": 1796405766.8314714,
+  "n": 30,
+  "budget_rub": 120.0,
+  "generator": {
+    "model": "z-ai/glm-5.3-flash",
+    "temperature": 0.9
+  },
+  "runner": {
+    "model": "z-ai/glm-5.3-flash",
+    "temperature": 0.25,
+    "max_tokens": 1200
+  },
+  "judge": {
+    "model": "kimi-k3.1-pro",
+    "temperature": 0.1,
+    "max_tokens": 3000
+  },
+  "prices": {
+    "z-ai/glm-5.3-flash": [
+      18,
+      60
+    ],
+    "kimi-k3.1-pro": [
+      240.0,
+      1201.0
+    ]
+  },
+  "max_attempts": 3,
+  "checkpoint_every": 5,
+  "spec_hash": "34ec2969280a175d",
+  "n_actual": 27
+}

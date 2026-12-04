@@ -1,0 +1,15 @@
+{
+  "base_url": "https://caila.io/api/openai/v1",
+  "key_file": "~/.config/caila/api-key.txt",
+  "n": 30,
+  "budget_rub": 120,
+  "generator": { "model": "z-ai/glm-5.3-flash", "temperature": 0.9 },
+  "runner": { "model": "z-ai/glm-5.3-flash", "temperature": 0.25, "max_tokens": 1200 },
+  "judge": { "model": "kimi-k3.1-pro", "temperature": 0.1, "max_tokens": 3000 },
+  "prices": {
+    "z-ai/glm-5.3-flash": [18, 60],
+    "kimi-k3.1-pro": [240, 1201]
+  },
+  "max_attempts": 3,
+  "checkpoint_every": 5
+}

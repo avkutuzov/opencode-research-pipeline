@@ -1,0 +1,34 @@
+{
+  "name": "opencode-research-pipeline",
+  "version": "1.0.0",
+  "description": "Research pipeline for OpenCode: spec -> gen -> run -> blind judge -> report. Plugin (research_status/research_phase tools) + skill (methodology + stdlib python script).",
+  "type": "module",
+  "exports": {
+    ".": "./plugin/index.ts"
+  },
+  "files": [
+    "plugin",
+    "skill",
+    "config",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "research",
+    "llm-eval",
+    "batch",
+    "judge",
+    "pipeline"
+  ],
+  "license": "MIT",
+  "author": "Artem Kutuzov",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/avkutuzov/opencode-research-pipeline.git"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.4.4"
+  }
+}

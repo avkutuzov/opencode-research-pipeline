@@ -1,0 +1,58 @@
+{
+  "ts": 1796408004.543686,
+  "key_source": "opencode-auth-db (read-only)",
+  "base_url": "https://caila.io/api/openai/v1",
+  "kimi_ids": [
+    "kimi-k2.7-code",
+    "kimi-k3",
+    "kimi-k3.1",
+    "kimi-k3.1-pro",
+    "kimi-k3.1-pro-highspeed",
+    "moonshotai/kimi-k2",
+    "moonshotai/kimi-k2-0905",
+    "moonshotai/kimi-k2-thinking",
+    "moonshotai/kimi-k2.5",
+    "moonshotai/kimi-k2.6",
+    "moonshotai/kimi-k2.7-code",
+    "moonshotai/kimi-k3",
+    "moonshotai/kimi-k3.1-pro"
+  ],
+  "thinking_probe": {
+    "plain": {
+      "ok": true,
+      "reasoning_len": 0,
+      "reasoning_tokens_api": 2,
+      "completion_tokens": 3,
+      "latency_ms": 1520,
+      "preview": "2",
+      "cost_rub": 0.0009
+    },
+    "thinking:{type:enabled}": {
+      "ok": true,
+      "reasoning_len": 0,
+      "reasoning_tokens_api": 2,
+      "completion_tokens": 3,
+      "latency_ms": 1463,
+      "preview": "2",
+      "cost_rub": 0.0009
+    },
+    "reasoning_effort:high": {
+      "ok": true,
+      "reasoning_len": 226,
+      "reasoning_tokens_api": 61,
+      "completion_tokens": 64,
+      "latency_ms": 1964,
+      "preview": "2",
+      "cost_rub": 0.0045
+    },
+    "enable_thinking:true": {
+      "ok": true,
+      "reasoning_len": 0,
+      "reasoning_tokens_api": 2,
+      "completion_tokens": 3,
+      "latency_ms": 1343,
+      "preview": "2",
+      "cost_rub": 0.0009
+    }
+  }
+}

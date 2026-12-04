@@ -1,0 +1,65 @@
+{
+  "generated_cases": 27,
+  "gen_cost_rub": 0.27,
+  "judge_cost_rub": 34.8,
+  "judge_failures": 0,
+  "by_arm": {
+    "nothink": {
+      "n": 27,
+      "correct_rate": 1.0,
+      "format_rate": 1.0,
+      "mean_quality": 2.0,
+      "mean_tokens_out": 124.3,
+      "mean_reasoning_chars": 82.0,
+      "mean_latency_ms": 2868,
+      "cost_rub": 0.24
+    },
+    "think": {
+      "n": 27,
+      "correct_rate": 0.963,
+      "format_rate": 0.963,
+      "mean_quality": 1.93,
+      "mean_tokens_out": 406.9,
+      "mean_reasoning_chars": 729.6,
+      "mean_latency_ms": 5245,
+      "cost_rub": 0.69
+    }
+  },
+  "paired": {
+    "both_correct": [
+      "c10",
+      "c21",
+      "c09",
+      "c14",
+      "c16",
+      "c08",
+      "c03",
+      "c07",
+      "c20",
+      "c05",
+      "c26",
+      "c22",
+      "c15",
+      "c25",
+      "c18",
+      "c11",
+      "c19",
+      "c04",
+      "c12",
+      "c06",
+      "c01",
+      "c17",
+      "c23",
+      "c13",
+      "c27",
+      "c02"
+    ],
+    "both_wrong": [],
+    "only_nothink": [
+      "c24"
+    ],
+    "only_think": []
+  },
+  "total_spend_rub": 36.71,
+  "budget_rub": 120.0
+}
