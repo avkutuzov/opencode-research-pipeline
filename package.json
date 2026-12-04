@@ -1,6 +1,6 @@
 ﻿{
   "name": "opencode-research-pipeline",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "description": "Research pipeline for OpenCode: spec -> gen -> run -> blind judge -> report. Plugin (research_status/research_phase tools) + skill (methodology + stdlib python script).",
   "type": "module",
   "exports": {

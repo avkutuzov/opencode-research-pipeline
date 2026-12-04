@@ -53,6 +53,7 @@ DEFAULT_CONFIG = {
     "runner": {"model": "z-ai/glm-5.3-flash", "temperature": 0.25, "max_tokens": 1200},
     "judge": {"model": "kimi-k3.1-pro", "temperature": 0.1, "max_tokens": 3000},
     "reporter": {"model": "kimi-k3.1-pro", "temperature": 0.3, "max_tokens": 8000},
+    "planner": {"model": "kimi-k3.1-pro", "temperature": 0.4, "max_tokens": 8000},
     "prices": {  # руб за 1М токенов [input, output]
         "z-ai/glm-5.3-flash": [18, 60],
         "kimi-k3.1-pro": [240, 1201],
@@ -88,7 +89,7 @@ def load_config() -> None:
     CFG_SOURCES["user_config_path"] = str(USER_CONFIG_PATH)
     if USER_CONFIG_PATH.exists():
         try:
-            user = json.loads(USER_CONFIG_PATH.read_text(encoding="utf-8"))
+            user = json.loads(USER_CONFIG_PATH.read_text(encoding="utf-8-sig"))
             CFG_SOURCES["user_config"] = "loaded"
         except Exception as e:
             CFG_SOURCES["user_config"] = f"ОШИБКА разбора: {e}"[:120]
@@ -104,7 +105,8 @@ def log(msg: str) -> None:
 
 
 def read_text(p: Path) -> str:
-    return p.read_text(encoding="utf-8")
+    # utf-8-sig: переживает BOM (PS 5.1 Set-Content -Encoding UTF8 пишет BOM; без sig json парсится с ошибкой)
+    return p.read_text(encoding="utf-8-sig")
 
 
 def load_json(p: Path):
@@ -207,7 +209,7 @@ def resolve_key(cfg: dict | None = None, with_source: bool = False):
         return ("env:CAILA_API_KEY", k) if with_source else k
     kf = Path(os.path.expanduser(cfg.get("key_file") or ""))
     if kf.exists():
-        k = kf.read_text(encoding="utf-8").strip()
+        k = kf.read_text(encoding="utf-8-sig").strip()
         if k:
             return (f"file:{kf}", k) if with_source else k
     k = _key_from_db()
@@ -379,6 +381,64 @@ def cmd_probe(args) -> None:
     rec = [i for i in kimis if re.search(r"k3\.1.*pro", i, re.I) and not re.search(r"highspeed", i, re.I)]
     if rec:
         log(f"Рекомендация судьи: {rec[0]}")
+
+
+def cmd_spec(args) -> None:
+    """Черновик спеки от роли planner (вызывается ДО init; аппрув человека обязателен)."""
+    study = Path(args.study)
+    spec_dst = study / "spec.md"
+    if spec_dst.exists() and not args.force:
+        sys.exit(f"{spec_dst} уже существует; для перезаписи добавьте --force")
+
+    brief = (args.brief or "").strip()
+    if args.brief_file:
+        brief = read_text(args.brief_file).strip()
+    if not brief:
+        sys.exit('пустой бриф: передайте --brief "..." или --brief-file <файл>')
+
+    pcfg = CFG.get("planner") or {}
+    if not pcfg.get("model"):
+        sys.exit("planner не настроен (planner.model в ~/.config/opencode/research-pipeline.json); "
+                 "запустите /research-setup или напишите спеку вручную по references/templates.md")
+
+    key = resolve_key()
+    study.mkdir(parents=True, exist_ok=True)
+    mt = int(pcfg.get("max_tokens", 8000))
+    info, text = {}, ""
+    for attempt in (1, 2):
+        r = chat(key, pcfg["model"],
+                 [{"role": "system", "content": PLANNER_SYSTEM},
+                  {"role": "user",
+                   "content": f"Бриф задачи:\n\n{brief}\n\nКаталог исследования: {study}"}],
+                 temperature=pcfg.get("temperature", 0.4),
+                 max_tokens=mt)
+        usage = r.get("usage") or {}
+        info = {
+            "model": pcfg["model"],
+            "tokens_in": tok(usage, "prompt_tokens", "input_tokens"),
+            "tokens_out": answer_tokens(usage),
+            "reasoning_len": r.get("reasoning_len", 0),
+            "cost_rub": round(cost_rub(CFG["prices"], pcfg["model"], usage), 4),
+            "latency_ms": r.get("latency_ms"),
+            "attempts": attempt,
+        }
+        text = (r.get("text") or "").strip()
+        if text or mt >= 12000:
+            break
+        mt = min(12000, mt * 2)  # reasoning-модель могла израсходовать лимит на размышления
+    (study / "spec.json").write_text(json.dumps(
+        {"ts": time.time(), "used": bool(text), **info},
+        ensure_ascii=False, indent=2), encoding="utf-8")
+    if not text:
+        sys.exit("планер вернул пустой ответ (reasoning съел max_tokens?) — "
+                 "перезапустите spec или увеличьте planner.max_tokens")
+    if not text.lstrip().startswith("#"):
+        text = f"# Спека: {study.name}\n\n" + text
+    spec_dst.write_text(text + "\n", encoding="utf-8")
+    log(f"planner: черновик спеки в {spec_dst} ({info['model']}, "
+        f"{info['tokens_in']}/{info['tokens_out']}t, {info['cost_rub']} ₽)")
+    log("ДАЛЬШЕ: спека требует АППРУВА ЧЕЛОВЕКА до init/gen — проверьте arms, "
+        "рубрику судьи, n и бюджет; затем init -> probe -> gen -> run -> judge -> report.")
 
 
 def cmd_init(args) -> None:
@@ -811,12 +871,24 @@ def cmd_config(args) -> None:
         key_src = resolve_key(with_source=True)[0]
     except SystemExit:
         key_src = "КЛЮЧ НЕ НАЙДЕН"
+    # дрифт: роли, которых нет в ФАЙЛЕ пользователя (подхвачен дефолт — стоит перенастроить)
+    user_cfg = {}
+    if CFG_SOURCES.get("user_config") == "loaded":
+        try:
+            user_cfg = load_json(USER_CONFIG_PATH)
+        except Exception:
+            user_cfg = {}
+    missing = [r for r in ("planner", "generator", "runner", "judge", "reporter")
+               if not ((user_cfg.get(r) or {}).get("model") or "").strip()]
     out = {
         "user_config_path": str(USER_CONFIG_PATH),
         "user_config": CFG_SOURCES.get("user_config"),
         "key_source": key_src,
+        "roles_not_in_user_config": missing,
         "effective": CFG,
     }
+    if missing:
+        out["hint"] = "запустите /research-setup — мастер выберет модели и для новых ролей"
     log(json.dumps(out, ensure_ascii=False, indent=1))
 
 
@@ -870,6 +942,21 @@ JUDGE_SYSTEM = """Ты — строгий независимый судья от
 не угадывай намерения. Ответ — СТРОГО один JSON-объект без markdown."""
 
 
+PLANNER_SYSTEM = """Ты — методолог исследований LLM, пишешь черновик спеки (spec.md) для конвейера
+research-pipeline: спека -> генерация кейсов -> прогоны -> слепой судья -> отчёт.
+По брифу пользователя составь спецификацию сравнительного исследования. Обязательные разделы:
+1) Цель и главный вопрос (что сравниваем и какой исход считаем успехом);
+2) Руки (arms): id, модель, параметры (thinking/temperature), зачем каждая в сравнении;
+3) Кейсы: что такое один кейс, поля (prompt, answer keys), требования к сложности
+   (base fail-rate желательно 30-60%, иначе разницу не увидеть), источник, n;
+4) Рубрика судьи: поля вердикта (correct/format/quality 0-5), критерии, анти-биас (судья не видит руку);
+5) Метрики и план анализа: парные исходы, пороги шума с учётом n;
+6) Бюджет и стоп-условия: оценки стоимости по ролям, лимит ₽, стоп-бак на ретраи;
+7) Ограничения и угрозы валидности.
+Пиши на русском, компактный markdown, заголовок первого уровня "# Спека: <slug>".
+Цены моделей не выдумывай: если их нет в брифе — помети "<цена: уточнить>".
+Верни ЧИСТЫЙ markdown без мета-комментариев о себе. Спеку будет утверждать человек."""
+
 REPORTER_SYSTEM = """Ты — аналитик, подводящий итоги завершённого исследования LLM. Тебе даны спецификация задачи,
 руки сравнения, статистика и типичные замечания судьи. Напиши раздел «Подведение итогов» на русском языке.
 Правила: опирайся ТОЛЬКО на переданные данные; не выдумывай числа — цифры бери из статистики как есть;
@@ -907,8 +994,16 @@ def reporter_input(state: dict, spec: str, arms_def: list, stats: dict, judged: 
 
 def main() -> None:
     load_config()
-    ap = argparse.ArgumentParser(description="Research pipeline (probe/init/gen/run/judge/report/status/config)")
+    ap = argparse.ArgumentParser(
+        description="Research pipeline (spec/probe/init/gen/run/judge/report/status/config)")
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("spec", help="черновик спеки от роли planner (аппрув человека — до init)")
+    p.add_argument("--study", required=True)
+    p.add_argument("--brief", default="", help="бриф задачи текстом")
+    p.add_argument("--brief-file", default="", help="бриф задачи из файла (utf-8)")
+    p.add_argument("--force", action="store_true", help="перезаписать существующий spec.md")
+    p.set_defaults(fn=cmd_spec)
 
     p = sub.add_parser("probe", help="проверка ключа, моделей и thinking-режимов")
     p.add_argument("--study", default="")

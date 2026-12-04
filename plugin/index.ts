@@ -31,6 +31,29 @@ function userConfigPath(): string {
   )
 }
 
+// JSON с защитой от BOM (PS 5.1 Set-Content -Encoding UTF8 пишет BOM; JSON.parse на \ufeff падает).
+function readJsonSafe(file: string): Record<string, unknown> | null {
+  try {
+    if (!existsSync(file)) return null
+    const raw = readFileSync(file, "utf-8").replace(/^\ufeff/, "")
+    return JSON.parse(raw) as Record<string, unknown>
+  } catch {
+    return null
+  }
+}
+
+// Версия схемы пользовательского конфига; растёт при добавлении ролей/полей.
+const CONFIG_VERSION = 2
+const ALL_ROLES = ["planner", "generator", "runner", "judge", "reporter"] as const
+
+// Дрифт конфига: роли, которых нет в ФАЙЛЕ пользователя (подхвачен дефолт — пора /research-setup).
+function configDrift(): string[] {
+  const cfg = readJsonSafe(userConfigPath()) ?? {}
+  return ALL_ROLES.filter(
+    (r) => !(((cfg[r] as { model?: string } | undefined)?.model ?? "").trim()),
+  )
+}
+
 function deepMerge(
   base: Record<string, unknown>,
   extra: Record<string, unknown>,
@@ -101,6 +124,7 @@ const WIZARD_PROMPT = `Ты проводишь интерактивный мас
 б) отфильтруй catalog по подстроке (без учёта регистра, по id и имени). Фильтр пуст или "показать рекомендованные" - основа recommended.
 в) question с максимум 6 кандидатами ИЗ ОТФИЛЬТРОВАННОГО: id, цена, одной строкой - почему подходит; если фильтрованных меньше трёх - дополни из recommended.
 НИКОГДА не выводи полный каталог в вопрос - каталог нужен только тебе для подбора кандидатов. Пользователь всегда может ввести свою модель свободным ответом. Роли и их особенности:
+- planner - планер, пишет черновик спеки (research.py spec, вызывается 1 раз на исследование): сильная методология и русская проза; допустимо совпадение с судьёй.
 - generator - генератор кейсов, temperature 0.9: дешёвая и разнообразная.
 - runner - исполнитель кейсов, temperature 0.25: дешёвая и стабильная; чаще всего та же, что generator.
 - judge - слепой судья, temperature 0.1: СТРОГО другая семья моделей, чем runner (анти-биас), сильная и дисциплинированная в JSON.
@@ -116,21 +140,22 @@ const ORCHESTRATOR_PROMPT = `Ты дирижёр конвейера research-pip
 
 ШАГ 1 - состояние. Вызови research.status (study - каталог исследования; если его ещё нет - предложи slug и создай). Прочитай ~/.config/opencode/research-pipeline.json и покажи пользователю таблицу: роль -> модель -> цена; рядом - текущую модель сессии. Если роли не настроены - остановись и предложи /research-setup.
 
-ШАГ 2 - спека. Составь spec.md по задаче (цель, вопросы, руки/arms, метрика, рубрика судьи, n, бюджет). БЕЗ явного аппрува человека фазы не запускать.
+ШАГ 2 - спека. Запусти research.phase (phase=spec, brief=суть задачи от пользователя) - черновик напишет роль planner. Если planner не настроен - предложи /research-setup или составь спеку сам по references/templates.md из скилла. БЕЗ явного аппрува человека фазы не запускать.
 
-ШАГ 3 - фазы в порядке: probe -> init -> gen -> run -> judge -> report.
+ШАГ 3 - фазы в порядке: spec (уже сделан в шаге 2) -> probe -> init -> gen -> run -> judge -> report.
 - probe/gen/run/judge/report - ТОЛЬКО инструментом research.phase (он зовёт роли-модели провайдера); init не делает вызовов моделей - запусти scripts/research.py init из скилла.
 - ЗАПРЕЩЕНО: генерировать кейсы, выполнять прогоны, судить вердикты или писать выводы исследования своей сессионной моделью - её ответы не попадают в runs.jsonl/judge.jsonl и обесценивают измерение.
 - После каждой фазы вызови research.status и покажи счётчики и потраченное; чекпоинт - в work.md проекта.
 
 Бюджет проверяй перед каждой фазой (spend в status): превышение - стоп и вопрос пользователю. Интерпретация готовых цифр из статуса и отчёта - твоя работа, делай её после report.`
 
-const DISCIPLINE_RULE = `ЖЕЛЕЗНОЕ ПРАВИЛО research-pipeline: исследовательские задачи (провести исследование, сравнить модели/режимы, прогнать кейсы, батч-оценка) выполняются ТОЛЬКО через конвейер - фазы probe/gen/run/judge/report инструментами research.* или scripts/research.py, которые вызывают настроенные роли-модели по API провайдера. ЗАПРЕЩЕНО генерировать кейсы, делать прогоны, судить или писать итоги исследования своей сессионной моделью - её ответы не попадают в артефакты конвейера и обесценивают измерение. Команды: /research (провести исследование), /research-setup (выбор моделей ролей).`
+const DISCIPLINE_RULE = `ЖЕЛЕЗНОЕ ПРАВИЛО research-pipeline: исследовательские задачи (провести исследование, сравнить модели/режимы, прогнать кейсы, батч-оценка) выполняются ТОЛЬКО через конвейер - фазы spec/probe/gen/run/judge/report инструментами research.* или scripts/research.py, которые вызывают настроенные роли-модели по API провайдера. ЗАПРЕЩЕНО генерировать кейсы, делать прогоны, судить, писать спеку или итоги исследования своей сессионной моделью (черновик спеки - роль planner) - её ответы не попадают в артефакты конвейера и обесценивают измерение. Команды: /research (провести исследование), /research-setup (выбор моделей ролей).`
 
 export default Plugin.define({
   id: "research-pipeline",
   async setup(ctx) {
     const script = resolveScript(ctx.options as { scriptPath?: string } | undefined)
+    let drift = configDrift()
     await ctx.tool.transform((editor) => {
       editor.namespace({
         name: "research",
@@ -153,16 +178,21 @@ export default Plugin.define({
       editor.add({
         name: "phase",
         description:
-          "Запустить фазу конвейера: probe | gen | run | judge | report. Фаза сама вызывает настроенные роли-модели через API провайдера - сессионная модель агента в прогон не входит. ЗАПРЕЩЕНО заменять фазу своей работой в чате (генерация кейсов, прогоны, вердикты): такие ответы не попадают в артефакты. Фазы идемпотентны; артефакты jsonl append-only. Фаза report после judge вызывает репортёра. После фазы вызвать research_status.",
+          "Запустить фазу конвейера: spec | probe | gen | run | judge | report (spec — черновик спеки ролью planner, требует brief; аппрув человека обязателен до gen). Фаза сама вызывает настроенные роли-модели через API провайдера - сессионная модель агента в прогон не входит. ЗАПРЕЩЕНО заменять фазу своей работой в чате (генерация кейсов, прогоны, вердикты): такие ответы не попадают в артефакты. Фазы идемпотентны; артефакты jsonl append-only. Фаза report после judge вызывает репортёра. После фазы вызвать research_status.",
         input: {
           type: "object",
           properties: {
             phase: {
               type: "string",
-              enum: ["probe", "gen", "run", "judge", "report"],
+              enum: ["spec", "probe", "gen", "run", "judge", "report"],
               description: "Фаза",
             },
             study: { type: "string", description: "Каталог исследования" },
+            brief: { type: "string", description: "Для phase=spec: бриф задачи (цель, руки, ожидания)" },
+            force: {
+              type: "boolean",
+              description: "Для phase=spec: перезаписать существующий spec.md",
+            },
             dir: { type: "string", description: "Рабочий каталог проекта" },
           },
           required: ["phase", "study"],
@@ -170,10 +200,26 @@ export default Plugin.define({
         },
         options: { namespace: "research", codemode: true },
         execute: async (input, context) => {
-          const { phase, study } = input as { phase: string; study: string; dir?: string }
+          const { phase, study, brief, force } = input as {
+            phase: string
+            study: string
+            brief?: string
+            force?: boolean
+            dir?: string
+          }
           const dir = (input as { dir?: string }).dir ?? ctx.location.directory
           const args =
             phase === "probe" ? ["probe", "--study", study] : [phase, "--study", study]
+          if (phase === "spec") {
+            if (!brief || !brief.trim()) {
+              return {
+                content:
+                  "Для phase=spec нужен brief — суть задачи одним абзацем (цель, что сравниваем, ожидания). Спросите у пользователя, если не задан.",
+              }
+            }
+            args.push("--brief", brief)
+            if (force) args.push("--force")
+          }
           const out = await execPy(script, args, dir, context?.signal)
           // хвост вывода, чтобы не раздувать контекст
           const lines = out.split("\n")
@@ -256,6 +302,7 @@ export default Plugin.define({
             config: {
               type: "object",
               properties: {
+                planner: roleSchema,
                 generator: roleSchema,
                 runner: roleSchema,
                 judge: roleSchema,
@@ -282,24 +329,24 @@ export default Plugin.define({
         options: { namespace: "research", codemode: true },
         execute: async (input) => {
           const cfg = (input as { config: Record<string, unknown> }).config
-          for (const role of ["generator", "runner", "judge", "reporter"] as const) {
+          for (const role of ALL_ROLES) {
             const r = cfg[role] as { model?: string } | undefined
             if (r != null && (!r.model || !String(r.model).trim())) {
               throw new Error(`${role}.model обязателен и не может быть пустым`)
             }
           }
           const file = userConfigPath()
-          let existing: Record<string, unknown> = {}
-          if (existsSync(file)) {
-            try {
-              existing = JSON.parse(readFileSync(file, "utf-8"))
-            } catch {
-              throw new Error(`Существующий конфиг ${file} не парсится — исправьте его вручную`)
-            }
+          const existing = readJsonSafe(file) ?? {}
+          if (existsSync(file) && existing === null) {
+            throw new Error(`Существующий конфиг ${file} не парсится — исправьте его вручную`)
           }
           const merged = deepMerge(existing, cfg)
+          merged.config_version = CONFIG_VERSION
           writeFileSync(file, JSON.stringify(merged, null, 2) + "\n", "utf-8")
-          return { content: `Записано в ${file}:\n${JSON.stringify(merged, null, 2)}` }
+          drift = configDrift()
+          return {
+            content: `Записано в ${file}:\n${JSON.stringify(merged, null, 2)}`,
+          }
         },
       })
     })
@@ -333,6 +380,12 @@ export default Plugin.define({
     })
     await ctx.session.hook("context", (event) => {
       event.system.push({ type: "text", text: DISCIPLINE_RULE })
+      if (drift.length > 0) {
+        event.system.push({
+          type: "text",
+          text: `[research-pipeline] Плагин обновился, конфиг ролей устарел: не настроены роли ${drift.join(", ")}. Сообщите пользователю и предложите /research-setup (выбор моделей всех ролей, включая новые).`,
+        })
+      }
     })
   },
 })

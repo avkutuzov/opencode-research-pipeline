@@ -35,7 +35,7 @@ for _s in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-PKG_VERSION = "1.1.2"
+PKG_VERSION = "1.2.0"
 PACKAGE = "opencode-research-pipeline"
 PLUGIN_SPEC = f"{PACKAGE}@^{PKG_VERSION}"
 
@@ -45,6 +45,7 @@ RESEARCH_PY = SKILL_SRC / "scripts" / "research.py"
 EXAMPLE_CFG = ROOT / "config" / "pipeline.example.json"
 
 ROLES = [
+    ("planner", "планер — черновик спеки (1 вызов на исследование) — сильная методология и проза"),
     ("generator", "генератор кейсов (t=0.9) — дешёвая и разнообразная"),
     ("runner", "исполнитель кейсов (t=0.25) — дешёвая и стабильная (часто = generator)"),
     ("judge", "слепой судья (t=0.1) — СТРОГО другая семья, сильная в JSON"),
@@ -378,7 +379,7 @@ def main() -> int:
         print(" - выбор моделей пропущен (неинтерактивный запуск).")
         print("   АГЕНТ: настройку ролей нужно продолжить самому, не оставляя выбор пользователю:")
         print("   1) вызови research.models — получишь реальные id моделей и цены;")
-        print("   2) для КАЖДОЙ роли (generator/runner/judge/reporter) свой фильтр: спроси примерное")
+        print("   2) для КАЖДОЙ роли (planner/generator/runner/judge/reporter) свой фильтр: спроси примерное")
         print("      название/префикс (например glm, kimi), отфильтруй каталог по подстроке;")
         print("      без фильтра — бери recommended;")
         print("   3) тут же предложи максимум 6 кандидатов из отфильтрованного этой роли")
