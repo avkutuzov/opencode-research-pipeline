@@ -9,7 +9,7 @@
 
 | Часть | Что | Где |
 |---|---|---|
-| Плагин | инструменты `research_status` / `research_phase` в opencode | `plugin/index.ts` |
+| Плагин | инструменты `research.*` (status/phase/models/setup) + команда `/research-setup` | `plugin/index.ts` |
 | Скилл | методология исследований + шаблоны спеки/рубрики | `skill/SKILL.md`, `skill/references/` |
 | Скрипт | `research.py` — фазы probe/init/gen/run/judge/report/status/config, только stdlib | `skill/scripts/research.py` |
 
