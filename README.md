@@ -57,7 +57,7 @@ python install.py --dry-run  # план без изменений; --verify — 
 
 ```jsonc
 // opencode.json
-{ "plugins": [{ "package": "opencode-research-pipeline@^1.3.0" }] }
+{ "plugins": [{ "package": "opencode-research-pipeline@^1.3.1" }] }
 ```
 
 Выбор моделей ролей — команда **`/research-setup`** в opencode: для каждой роли
@@ -129,8 +129,12 @@ system-промпт, инструменты запрещены) в `opencode.jso
 `opencode run --agent rp-<роль> --format json`. Песочница нужна, чтобы AGENTS.md и
 инструкции проекта не въезжали в каждый вызов роли лишними input-токенами;
 temperature соблюдается строго (через агента), max_tokens — только как подсказка
-модели (жёсткого лимита у CLI нет). Руки с `params` (thinking-флаги и т.п.)
-требуют прямого маршрута runner — фаза run откажется молча терять параметры.
+модели (жёсткого лимита у CLI нет). Параметры рук (thinking-флаги, reasoning_effort
+и т.п.) на этом маршруте проводятся **вариантами модели**: скрипт пишет в песочницу
+`provider.<pid>.models.<mid>.variants.<arm-id>.options = params` и вызывает руку
+с `--model providerID/modelID#<arm-id>`; рука без params идёт без варианта.
+(Custom `request`-оверлеи агентов opencode пока не отправляет с запросами —
+потому варианты.)
 
 Тот же выбор интерактивно делает мастер **`/research-setup`** (planner / generator /
 runner / judge / reporter — у каждой роли свой фильтр по двум каталогам: модели opencode

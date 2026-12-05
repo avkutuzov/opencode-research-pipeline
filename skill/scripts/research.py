@@ -273,16 +273,42 @@ def _agent_entries(roles=None) -> dict:
     return entries
 
 
-def ensure_agent_file(run_dir: Path, entries: dict) -> bool:
-    """Пишет <run_dir>/opencode.json с агентами ролей opencode-маршрута.
+def _arm_variant_id(arm: dict) -> str:
+    """Вариант модели для руки с params: безопасный суффикс #<id>."""
+    raw = str((arm or {}).get("id") or "arm")
+    return re.sub(r"[^0-9A-Za-z_-]+", "-", raw).strip("-") or "arm"
+
+
+def _arm_variants(runner_rc: dict, arms) -> list:
+    """[(variant_id, params, model_ref)] для рук с params на opencode-маршруте.
+
+    params руки идут в запрос как провайдер-опции варианта модели: в песочнице
+    пишется provider.<pid>.models.<mid>.variants.<id>.options = params (живой
+    тест: reasoning_effort=high через вариант даёт reasoning-токены, plain — нет),
+    вызов руки — с --model providerID/modelID#<variant>.
+    """
+    out: list = []
+    if route_of(runner_rc) != "opencode":
+        return out
+    for a in arms or []:
+        p = a.get("params") or {}
+        if p:
+            out.append((_arm_variant_id(a), dict(p), str(runner_rc["model"])))
+    return out
+
+
+def ensure_agent_file(run_dir: Path, entries: dict, variants: list | None = None) -> bool:
+    """Пишет <run_dir>/opencode.json: агенты ролей + варианты рук runner'а.
 
     entries: {role: (role_cfg, system_prompt)}. Агент несёт модель, temperature,
     system-промпт и запрет инструментов (слепота судьи, чистое завершение).
-    Файл pipeline-управляемый; "plugins": [] отключает чужие хуки в сессиях
-    ролей. Идемпотентно: при неизменном контенте не перезаписывает (частая
-    перезапись перед вызовом гонится с вотчером конфига фонового сервиса —
-    тот успевает прочитать старую версию и агент «не найден»). Возвращает
-    True, если файл изменился.
+    variants (см. _arm_variants) превращаются в provider.*.models.*.variants:
+    конфиг песочницы — pipeline-управляемый, глобальные определения моделей
+    opencode до-мерживает своими (deep merge по ключам).
+    "plugins": [] отключает чужие хуки в сессиях ролей. Идемпотентно: при
+    неизменном контенте не перезаписывает (частая перезапись перед вызовом
+    гонится с вотчером фонового сервиса — тот читает старую версию и агент
+    «не найден»). Возвращает True, если файл изменился.
     """
     agents = {}
     for role, (rc, system) in entries.items():
@@ -304,9 +330,19 @@ def ensure_agent_file(run_dir: Path, entries: dict) -> bool:
         if system:
             a["prompt"] = system
         agents[agent_name(role)] = a
+    provider: dict = {}
+    for vid, params, ref in (variants or []):
+        pid, _, mid = ref.partition("/")
+        if not pid or not mid:
+            continue
+        m = provider.setdefault(pid, {}).setdefault("models", {}).setdefault(mid, {})
+        m.setdefault("variants", {})[vid] = {"options": params}
     if not agents:
         return False
-    cfg = {"$schema": "https://opencode.ai/config.json", "agent": agents, "plugins": []}
+    cfg: dict = {"$schema": "https://opencode.ai/config.json", "agent": agents}
+    if provider:
+        cfg["provider"] = provider
+    cfg["plugins"] = []
     body = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
     p = run_dir / "opencode.json"
     try:
@@ -339,10 +375,13 @@ def _roles_sandbox(study: Path) -> Path:
     return sb
 
 
-def sync_agents(run_dir: Path, roles=None) -> None:
-    """Полный набор агентов в конфиг песочницы; после изменения — пауза на вотчер."""
+def sync_agents(run_dir: Path, roles=None, runner_rc: dict | None = None,
+                arms=None) -> None:
+    """Полный набор агентов (+варианты рук) в конфиг песочницы; после изменения — пауза на вотчер."""
     sb = _roles_sandbox(run_dir)
-    if ensure_agent_file(sb, _agent_entries(roles)):
+    changed = ensure_agent_file(sb, _agent_entries(roles),
+                                _arm_variants(runner_rc or (CFG.get("runner") or {}), arms))
+    if changed:
         log(f"агенты ролей записаны в {sb / 'opencode.json'}")
         time.sleep(1.5)  # вотчер фонового сервиса opencode не мгновенный
 
@@ -375,16 +414,19 @@ def _run_opencode(args_prefix: list, user: str, run_dir: Path, timeout: int) -> 
 
 
 def _chat_opencode(rc: dict, messages: list, *, role: str, run_dir: Path,
-                   title: str = "", timeout: int = 300) -> dict:
+                   title: str = "", timeout: int = 300,
+                   variant_suffix: str = "") -> dict:
     """Вызов роли через opencode CLI. Системный промпт/temperature несёт агент
-    (см. ensure_agent_file); здесь только пользовательский текст."""
+    (см. ensure_agent_file); здесь только пользовательский текст. variant_suffix —
+    вариант модели руки с params (#<id>, см. _arm_variants)."""
     user = "\n\n".join(m.get("content") or "" for m in messages if m.get("role") == "user")
     if len(user) > 28000:
         raise RuntimeError("промпт >28k знаков не влезает в argv Windows — "
                            "используйте прямой маршрут (route=direct)")
     ref = str(rc["model"])
-    if rc.get("variant"):
-        ref += "#" + str(rc["variant"])
+    suffix = variant_suffix or str(rc.get("variant") or "")
+    if suffix:
+        ref += "#" + suffix
     args = ["run", "--agent", agent_name(role), "--format", "json", "--archived",
             "--model", ref]
     if title:
@@ -420,8 +462,13 @@ def _chat_opencode(rc: dict, messages: list, *, role: str, run_dir: Path,
 
 
 def chat_role(role: str, rc: dict, messages: list, *, run_dir: Path | None = None,
-              system: str = "", title: str = "", timeout: int = 300):
-    """Единая точка вызова роли: opencode CLI или прямой HTTP к base_url."""
+              system: str = "", title: str = "", timeout: int = 300,
+              arm: dict | None = None):
+    """Единая точка вызова роли: opencode CLI или прямой HTTP к base_url.
+
+    arm — рука runner'а: на прямом маршруте её params уходят в тело запроса,
+    на opencode — вариант модели #<arm-id> (см. _arm_variants); у руки без
+    params остаётся вариант роли, если задан."""
     if route_of(rc) == "opencode":
         if run_dir is None:
             raise RuntimeError(f"роли {role} (route=opencode) нужен каталог run_dir")
@@ -430,15 +477,19 @@ def chat_role(role: str, rc: dict, messages: list, *, run_dir: Path | None = Non
         # вызов идёт из песочницы вне дерева проекта (без AGENTS.md проекта)
         entries = _agent_entries()
         entries[role] = (rc, system)
+        variants = _arm_variants(rc, [arm]) if arm else []
         sb = _roles_sandbox(run_dir)
-        if ensure_agent_file(sb, entries):
+        if ensure_agent_file(sb, entries, variants):
             time.sleep(1.5)  # вотчер фонового сервиса opencode не мгновенный
+        suffix = _arm_variant_id(arm) if (arm and (arm.get("params") or {})) else ""
         return _chat_opencode(rc, messages, role=role, run_dir=sb,
-                              title=title, timeout=timeout)
+                              title=title, timeout=timeout, variant_suffix=suffix)
     key = resolve_key()
+    extra = dict((arm or {}).get("params") or {}) if role == "runner" else {}
     return chat(key, rc["model"], messages,
                 temperature=rc.get("temperature"),
                 max_tokens=rc.get("max_tokens") or None,
+                extra=extra or None,
                 timeout=timeout)
 
 
@@ -954,11 +1005,9 @@ def cmd_run(args) -> None:
     runs_path = study / "runs.jsonl"
     rcfg = state["runner"]
     prices = state["prices"]
-    if route_of(rcfg) == "opencode" and any(a.get("params") for a in arms):
-        sys.exit("run: route=opencode не умеет передавать params рук (thinking-флаги и т.п.) "
-                 "— используйте прямой маршрут runner (route=direct) или рук без params; "
-                 "молчаливое отбрасывание параметров = невалидная серия")
-    sync_agents(study)
+    # параметры рук на opencode-маршруте проводятся вариантами модели
+    # (#<arm-id> с options в песочнице) — см. _arm_variants
+    sync_agents(study, runner_rc=rcfg, arms=arms if route_of(rcfg) == "opencode" else None)
     done = {(r["case_id"], r["arm"]) for r in load_jsonl(runs_path)}
 
     planned = [(c, a) for c in cases for a in arms if (c["id"], a["id"]) not in done]
@@ -976,7 +1025,7 @@ def cmd_run(args) -> None:
                          extra=arm.get("params") or {})
             else:
                 r = chat_role("runner", rcfg, [{"role": "user", "content": case["prompt"]}],
-                              run_dir=study, title=f"orp {study.name} run")
+                              run_dir=study, title=f"orp {study.name} run", arm=arm)
         except Exception as e:
             log(f"  [{i}/{len(planned)}] {case['id']}/{arm['id']}: ОШИБКА {str(e)[:120]} — пропуск")
             continue
