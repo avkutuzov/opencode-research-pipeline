@@ -35,7 +35,7 @@ for _s in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-PKG_VERSION = "1.2.0"
+PKG_VERSION = "1.3.0"
 PACKAGE = "opencode-research-pipeline"
 PLUGIN_SPEC = f"{PACKAGE}@^{PKG_VERSION}"
 
@@ -210,7 +210,8 @@ def fetch_catalog(provider: str) -> tuple[list[dict], str]:
                                capture_output=True, text=True, timeout=30)
             data = (json.loads(r.stdout or "{}") or {}).get("data") or []
         models = [
-            {"id": m.get("id", ""), "name": m.get("name") or m.get("id", ""),
+            {"id": (f"{m.get('providerID')}/{m.get('id')}" if m.get("providerID") else m.get("id", "")),
+             "name": m.get("name") or m.get("id", ""),
              "cost": (m.get("cost") or [{}])[0] if m.get("cost") else {}}
             for m in data
             if m.get("providerID") == provider
@@ -378,12 +379,13 @@ def main() -> int:
     elif not args.no_wizard:
         print(" - выбор моделей пропущен (неинтерактивный запуск).")
         print("   АГЕНТ: настройку ролей нужно продолжить самому, не оставляя выбор пользователю:")
-        print("   1) вызови research.models — получишь реальные id моделей и цены;")
+        print("   1) вызови research.models — получишь модели opencode (ссылки providerID/id, приоритет)") 
+        print("      и каталог провайдера конвейера (голые id, цены ₽);")
         print("   2) для КАЖДОЙ роли (planner/generator/runner/judge/reporter) свой фильтр: спроси примерное")
-        print("      название/префикс (например glm, kimi), отфильтруй каталог по подстроке;")
-        print("      без фильтра — бери recommended;")
+        print("      название/префикс (например glm, kimi), отфильтруй оба каталога по подстроке;")
+        print("      без фильтра — бери рекомендованные;")
         print("   3) тут же предложи максимум 6 кандидатов из отфильтрованного этой роли")
-        print("      инструментом question (id, цена, одна строка — почему подходит);")
+        print("      инструментом question (модель, цена, одна строка — почему подходит);")
         print("   4) для моделей без цены спроси ₽/1М [input, output];")
         print("   5) запиши выбор через research.setup и покажи итог роль -> модель -> цена.")
         print("   (То же самое делает команда /research-setup в сессии.)")

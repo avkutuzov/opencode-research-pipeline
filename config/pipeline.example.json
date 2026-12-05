@@ -1,5 +1,5 @@
 {
-  "config_version": 2,
+  "config_version": 3,
   "base_url": "https://caila.io/api/openai/v1",
   "key_file": "~/.config/caila/api-key.txt",
   "n": 30,

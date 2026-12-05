@@ -1,0 +1,26 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "opencode-research-pipeline",
+      "options": {
+        "config_version": 3,
+        "n": 30,
+        "budget_rub": 120,
+        "planner": { "model": "caila/kimi-k3.1-pro", "temperature": 0.4, "max_tokens": 8000 },
+        "generator": { "model": "caila/z-ai/glm-5.3-flash", "temperature": 0.9 },
+        "runner": { "model": "aitunnel/glm-5.3-flash", "temperature": 0.25, "max_tokens": 1200 },
+        "judge": { "model": "aitunnel/kimi-k3.1-pro", "temperature": 0.1, "max_tokens": 3000 },
+        "reporter": { "model": "caila/kimi-k3.1-pro", "temperature": 0.3, "max_tokens": 8000 },
+        "prices": {
+          "caila/kimi-k3.1-pro": [240, 1201],
+          "caila/z-ai/glm-5.3-flash": [18, 60],
+          "aitunnel/glm-5.3-flash": [18, 60],
+          "aitunnel/kimi-k3.1-pro": [240, 1201]
+        },
+        "max_attempts": 3,
+        "checkpoint_every": 5
+      }
+    }
+  ]
+}

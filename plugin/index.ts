@@ -43,14 +43,50 @@ function readJsonSafe(file: string): Record<string, unknown> | null {
 }
 
 // Версия схемы пользовательского конфига; растёт при добавлении ролей/полей.
-const CONFIG_VERSION = 2
+const CONFIG_VERSION = 3
 const ALL_ROLES = ["planner", "generator", "runner", "judge", "reporter"] as const
+const PLUGIN_PKG = "opencode-research-pipeline"
 
-// Дрифт конфига: роли, которых нет в ФАЙЛЕ пользователя (подхвачен дефолт — пора /research-setup).
-function configDrift(): string[] {
+// Роли из блока options плагина в opencode.json (проектном или глобальном).
+function optionsRoles(projectDir: string): Record<string, { model?: string }> {
+  const out: Record<string, { model?: string }> = {}
+  for (const file of [
+    path.join(os.homedir(), ".config", "opencode", "opencode.json"),
+    path.join(projectDir, "opencode.json"),
+    path.join(projectDir, ".opencode", "opencode.json"),
+  ]) {
+    const data = readJsonSafe(file)
+    const plugins = data?.plugins
+    if (!Array.isArray(plugins)) continue
+    for (const e of plugins) {
+      if (
+        e && typeof e === "object" &&
+        String((e as { package?: string }).package ?? "").split("@")[0] === PLUGIN_PKG
+      ) {
+        const o = (e as { options?: Record<string, unknown> }).options
+        if (o && typeof o === "object") {
+          for (const r of ALL_ROLES) {
+            const role = o[r] as { model?: string } | undefined
+            if (role && typeof role === "object" && String(role.model ?? "").trim()) {
+              out[r] = { model: String(role.model) }
+            }
+          }
+        }
+      }
+    }
+  }
+  return out
+}
+
+// Дрифт конфига: роли, которых нет ни в ФАЙЛЕ пользователя, ни в блоке options
+// opencode.json (подхвачен дефолт — пора /research-setup).
+function configDrift(projectDir: string): string[] {
   const cfg = readJsonSafe(userConfigPath()) ?? {}
+  const opts = optionsRoles(projectDir)
   return ALL_ROLES.filter(
-    (r) => !(((cfg[r] as { model?: string } | undefined)?.model ?? "").trim()),
+    (r) =>
+      !(((cfg[r] as { model?: string } | undefined)?.model ?? "").trim()) &&
+      !(opts[r]?.model ?? "").trim(),
   )
 }
 
@@ -107,38 +143,55 @@ const inputStudy = {
 const roleSchema = {
   type: "object" as const,
   properties: {
-    model: { type: "string", description: "id модели у провайдера конвейера" },
+    model: {
+      type: "string",
+      description:
+        "Модель роли: providerID/modelID — вызов через opencode (ключи берёт opencode); " +
+        "голый id без префикса провайдера — прямой HTTP к base_url провайдера конвейера",
+    },
+    route: {
+      type: "string",
+      enum: ["opencode", "direct"],
+      description: "Маршрут вызова; по умолчанию авто: префикс модели = id провайдера opencode -> opencode",
+    },
+    variant: { type: "string", description: "Вариант модели opencode (суффикс #variant)" },
     temperature: { type: "number" },
-    max_tokens: { type: "integer" },
+    max_tokens: {
+      type: "integer",
+      description: "Лимит токенов (строго — только на прямом маршруте; на opencode — подсказка модели)",
+    },
   },
   required: ["model"],
   additionalProperties: false,
 }
 
-const WIZARD_PROMPT = `Ты проводишь интерактивный мастер настройки конвейера research-pipeline: пользователь выбирает модели для ролей. Действуй по шагам; все выборы спрашивай у пользователя инструментом question (3-6 конкретных вариантов + возможность своего ответа), за него не выбирай.
+const WIZARD_PROMPT = `Ты проводишь интерактивный мастер настройки конвейера research-pipeline: пользователь выбирает модели для ролей — КАЖДОЙ роли можно назначить модель своего провайдера. Действуй по шагам; все выборы спрашивай у пользователя инструментом question (3-6 конкретных вариантов + возможность своего ответа), за него не выбирай.
 
-ШАГ 1 - данные. Вызови research.models. В ответе: provider_pipeline.recommended - модели с известными ценами (НАЧНИ КАНДИДАТОВ С НИХ), provider_pipeline.catalog - полный каталог id (только для тебя; каталог id реально доступен по ключу), opencode_registry - модели opencode (цены USD/1M). Предлагать можно ТОЛЬКО id из каталога провайдера конвейера - именно через него идут прогоны.
+ШАГ 1 - данные. Вызови research.models. В ответе два каталога:
+- provider_pipeline.recommended / catalog - модели провайдера конвейера по его ключу (голые id; цены ₽/1М в known_prices_rub);
+- opencode_registry - модели, настроенные в opencode (ссылки providerID/id, цены USD/1M) - ИМЕННО ИХ СТАВЬ ПЕРВЫМИ КАНДИДАТАМИ: вызов идёт через opencode, ключи брать не нужно.
+Голые id из provider_pipeline доступны по прямому маршруту; ссылки из opencode_registry - по маршруту opencode.
 
 ШАГ 2 - роли, по одной, у КАЖДОЙ свой фильтр. Для роли по порядку:
-а) question "По какому примерному названию фильтровать модели для <роль>?" - варианты: "показать рекомендованные", "тот же фильтр, что для предыдущей роли" (кроме первой роли), 2-3 популярных префикса из каталога (например "glm", "kimi", "deepseek") + свободный ввод.
-б) отфильтруй catalog по подстроке (без учёта регистра, по id и имени). Фильтр пуст или "показать рекомендованные" - основа recommended.
-в) question с максимум 6 кандидатами ИЗ ОТФИЛЬТРОВАННОГО: id, цена, одной строкой - почему подходит; если фильтрованных меньше трёх - дополни из recommended.
-НИКОГДА не выводи полный каталог в вопрос - каталог нужен только тебе для подбора кандидатов. Пользователь всегда может ввести свою модель свободным ответом. Роли и их особенности:
+а) question "По какому примерному названию фильтровать модели для <роль>?" - варианты: "показать рекомендованные", "тот же фильтр, что для предыдущей роли" (кроме первой роли), 2-3 популярных префикса из каталогов (например "glm", "kimi", "deepseek") + свободный ввод.
+б) отфильтруй ОБА каталога по подстроке (без учёта регистра, по id и имени). Фильтр пуст или "показать рекомендованные" - основа: модели opencode_registry с известной ценой, затем provider_pipeline.recommended.
+в) question с максимум 6 кандидатами ИЗ ОТФИЛЬТРОВАННОГО: ссылка модели, цена, одной строкой - почему подходит.
+НИКОГДА не выводи полные каталоги в вопрос - они нужны только тебе для подбора кандидатов. Пользователь всегда может ввести свою модель свободным ответом. Роли и их особенности:
 - planner - планер, пишет черновик спеки (research.py spec, вызывается 1 раз на исследование): сильная методология и русская проза; допустимо совпадение с судьёй.
 - generator - генератор кейсов, temperature 0.9: дешёвая и разнообразная.
 - runner - исполнитель кейсов, temperature 0.25: дешёвая и стабильная; чаще всего та же, что generator.
-- judge - слепой судья, temperature 0.1: СТРОГО другая семья моделей, чем runner (анти-биас), сильная и дисциплинированная в JSON.
+- judge - слепой судья, temperature 0.1: СТРОГО другая семья моделей, чем runner (анти-биас), сильная и дисциплинированная в JSON; модель другого провайдера - плюс к независимости.
 - reporter - репортёр, пишет раздел «Подведение итогов» задачи после судьи (цель -> метод -> цифры -> выводы): сильная русская проза и аккуратность с числами; вызывается 1 раз на исследование, поэтому цена вторична; допустимо совпадение с судьёй.
 
-ШАГ 3 - цены. Для каждой выбранной модели без известной цены спроси цену за 1М токенов [input, output] в рублях (можно приблизительную; влияет только на учёт бюджета).
+ШАГ 3 - цены. Для каждой выбранной модели без известной цены спроси цену за 1М токенов [input, output] В РУБЛЯХ (можно приблизительную; влияет только на учёт бюджета; USD-цену из реестра переведи в рубли по курсу, если пользователь не дал свою).
 
-ШАГ 4 - запись. Вызови research.setup с config: выбранные роли (поле model обязательно; temperature/max_tokens не передавай - возьмутся по умолчанию, если пользователь явно не попросил иное) и prices для новых моделей. Покажи итог: роль -> модель -> цена, путь записанного конфига; напомни порядок запуска: спека (аппрув человека) -> init -> gen -> run -> judge -> report, а перед первым прогоном полезен probe.
+ШАГ 4 - запись. Вызови research.setup с config: выбранные роли (поле model обязательно; для ссылок opencode_registry передавай её как есть - "providerID/id", маршрут определится сам; temperature/max_tokens не передавай - возьмутся по умолчанию, если пользователь явно не попросил иное) и prices для новых моделей. Покажи итог: роль -> модель -> маршрут -> цена, путь записанного конфига; напомни порядок запуска: спека (аппрув человека) -> init -> gen -> run -> judge -> report, а перед первым прогоном полезен probe.
 
 Ничего, кроме пользовательского конфига конвейера, не меняй. Ключи API не запрашивай и никуда не записывай.`
 
 const ORCHESTRATOR_PROMPT = `Ты дирижёр конвейера research-pipeline, а не исполнитель. Проводи задачу пользователя СТРОГО через конвейер - фазы выполняют настроенные роли-модели через API провайдера, твоя сессионная модель в прогон не входит.
 
-ШАГ 1 - состояние. Вызови research.status (study - каталог исследования; если его ещё нет - предложи slug и создай). Прочитай ~/.config/opencode/research-pipeline.json и покажи пользователю таблицу: роль -> модель -> цена; рядом - текущую модель сессии. Если роли не настроены - остановись и предложи /research-setup.
+ШАГ 1 - состояние. Вызови research.status (study - каталог исследования; если его ещё нет - предложи slug и создай). Прочитай ~/.config/opencode/research-pipeline.json и блок options плагина в opencode.json (он перекрывает) и покажи пользователю таблицу: роль -> модель -> маршрут -> цена; рядом - текущую модель сессии. Если роли не настроены - остановись и предложи /research-setup.
 
 ШАГ 2 - спека. Запусти research.phase (phase=spec, brief=суть задачи от пользователя) - черновик напишет роль planner. Если planner не настроен - предложи /research-setup или составь спеку сам по references/templates.md из скилла. БЕЗ явного аппрува человека фазы не запускать.
 
@@ -155,7 +208,7 @@ export default Plugin.define({
   id: "research-pipeline",
   async setup(ctx) {
     const script = resolveScript(ctx.options as { scriptPath?: string } | undefined)
-    let drift = configDrift()
+    let drift = configDrift(ctx.location.directory)
     await ctx.tool.transform((editor) => {
       editor.namespace({
         name: "research",
@@ -295,7 +348,7 @@ export default Plugin.define({
       editor.add({
         name: "setup",
         description:
-          "Записать выбор ролей конвейера (generator/runner/judge/reporter) и цены в пользовательский конфиг ~/.config/opencode/research-pipeline.json (глубокое слияние с существующим). Ключи API не принимаются и не хранятся. Используется мастером /research-setup.",
+          "Записать выбор ролей конвейера (planner/generator/runner/judge/reporter) и цены в пользовательский конфиг ~/.config/opencode/research-pipeline.json (глубокое слияние с существующим). Модель роли — providerID/modelID (маршрут opencode) или голый id (прямой маршрут провайдера конвейера); у каждой роли своя модель — можно из разных провайдеров. Ключи API не принимаются и не хранятся. Роли также можно задать блоком options плагина в opencode.json — он перекрывает этот конфиг. Используется мастером /research-setup.",
         input: {
           type: "object",
           properties: {
@@ -343,7 +396,7 @@ export default Plugin.define({
           const merged = deepMerge(existing, cfg)
           merged.config_version = CONFIG_VERSION
           writeFileSync(file, JSON.stringify(merged, null, 2) + "\n", "utf-8")
-          drift = configDrift()
+          drift = configDrift(ctx.location.directory)
           return {
             content: `Записано в ${file}:\n${JSON.stringify(merged, null, 2)}`,
           }
@@ -367,7 +420,7 @@ export default Plugin.define({
       editor.add({
         name: "research-setup",
         description:
-          "Мастер research-pipeline: провести по выбору моделей ролей (generator/runner/judge/reporter) из доступных и записать конфиг",
+          "Мастер research-pipeline: провести по выбору моделей всех ролей (planner/generator/runner/judge/reporter) — каждой роли своя модель, можно из любого настроенного в opencode провайдера — и записать конфиг",
         execute: async ({ sessionID, prompt, delivery }) => {
           const extra = prompt?.text?.trim()
           await ctx.session.prompt({
@@ -383,7 +436,7 @@ export default Plugin.define({
       if (drift.length > 0) {
         event.system.push({
           type: "text",
-          text: `[research-pipeline] Плагин обновился, конфиг ролей устарел: не настроены роли ${drift.join(", ")}. Сообщите пользователю и предложите /research-setup (выбор моделей всех ролей, включая новые).`,
+          text: `[research-pipeline] Конфиг ролей не полон: не настроены роли ${drift.join(", ")}. Сообщите пользователю и предложите /research-setup (выбор моделей всех ролей — можно из разных провайдеров opencode) или блок options плагина в opencode.json.`,
         })
       }
     })

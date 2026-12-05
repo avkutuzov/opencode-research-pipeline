@@ -9,10 +9,18 @@ research.py — конвейер исследований: probe -> init -> gen 
 - Артефакты *.jsonl — append-only, руками не редактировать.
 - Только stdlib Python 3. Никаких внешних зависимостей.
 - Конфиг слоями (сверху вниз): CLI-флаги -> state.json исследования ->
-  пользовательский файл -> встроенные дефолты.
-- Секреты: env CAILA_API_KEY -> файл ключа (config: key_file) -> auth-стор
-  opencode (sqlite, read-only). Значение ключа НИКОГДА не печатается и не
-  пишется в файлы; в git/npm не попадает.
+  блок options плагина в opencode.json (проектный > глобальный) ->
+  ~/.config/opencode/research-pipeline.json -> встроенные дефолты.
+- Маршруты роли: route=opencode — вызов через opencode CLI (модель в формате
+  providerID/modelID, ключами занимается opencode; temperature/system несёт
+  агент rp-<роль>, которого скрипт пишет в opencode.json изолированной
+  песочницы в temp — вне дерева проекта, чтобы AGENTS.md проекта не въезжал
+  в каждый вызов роли); route=direct (по умолчанию для голых id без префикса
+  провайдера) — прямой HTTP к base_url с ключом. Роли могут смешивать маршруты.
+- Секреты: ключ Caila нужен только прямому маршруту: env CAILA_API_KEY ->
+  файл ключа (config: key_file) -> auth-стор opencode (sqlite, read-only).
+  Значение ключа НИКОГДА не печатается и не пишется в файлы; в git/npm не
+  попадает. Маршрут opencode ключей не касается вовсе.
 
 Роли моделей (анти-биас): генератор и исполнитель — одна (дешёвая) семья,
 судья — ДРУГАЯ семья, слепой (не видит имя руки и предыдущие вердикты).
@@ -24,8 +32,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -70,6 +81,10 @@ USER_CONFIG_PATH = Path(
 CFG: dict = {}          # эффективный конфиг, заполняется в main()
 CFG_SOURCES: dict = {}  # откуда что взялось (для config/status)
 
+ROLE_NAMES = ("planner", "generator", "runner", "judge", "reporter")
+PLUGIN_PKG = "opencode-research-pipeline"
+AGENT_PREFIX = "rp-"
+
 
 def deep_merge(base: dict, extra: dict) -> dict:
     out = dict(base)
@@ -79,6 +94,91 @@ def deep_merge(base: dict, extra: dict) -> dict:
         else:
             out[k] = v
     return out
+
+
+# ------------------------------------------------------- блок options плагина
+# Модели ролей можно задать блоком options плагина в opencode.json (глобальном
+# или проектном) — там и модели (в формате opencode providerID/modelID), и
+# температуры, и цены. Он перекрывает legacy-файл research-pipeline.json.
+
+def _read_json_loose(p: Path):
+    """JSON без BOM; не-парсируемый файл (JSONC) -> None."""
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return None
+
+
+def _plugin_options_from(p: Path) -> dict:
+    d = _read_json_loose(p)
+    if not isinstance(d, dict):
+        return {}
+    plugins = d.get("plugins")
+    if not isinstance(plugins, list):
+        return {}
+    for e in plugins:
+        if isinstance(e, dict) and str(e.get("package", "")).split("@")[0] == PLUGIN_PKG:
+            o = e.get("options")
+            if isinstance(o, dict):
+                return o
+    return {}
+
+
+_OPTIONS_KEYS = set(ROLE_NAMES) | {"n", "budget_rub", "prices", "max_attempts", "checkpoint_every"}
+
+
+def opencode_options() -> tuple[dict, str]:
+    """Блок options плагина: глобальный opencode.json + проектный (проектный сильнее)."""
+    opts: dict = {}
+    srcs: list[str] = []
+    g = _plugin_options_from(HOME / ".config" / "opencode" / "opencode.json")
+    if g:
+        opts = deep_merge(opts, {k: v for k, v in g.items() if k in _OPTIONS_KEYS})
+        srcs.append("global opencode.json")
+    for name in ("opencode.json", os.path.join(".opencode", "opencode.json")):
+        p = Path.cwd() / name
+        pr = _plugin_options_from(p)
+        if pr:
+            opts = deep_merge(opts, {k: v for k, v in pr.items() if k in _OPTIONS_KEYS})
+            srcs.append(str(p))
+    return opts, (" + ".join(srcs) if srcs else "не найден")
+
+
+_OP_PROVIDERS: list | None = None
+
+
+def opencode_provider_ids() -> set:
+    """id провайдеров, настроенных в opencode (глобально и в проекте) — для авто-маршрута."""
+    global _OP_PROVIDERS
+    if _OP_PROVIDERS is not None:
+        return _OP_PROVIDERS
+    ids: set = set()
+    files = [HOME / ".config" / "opencode" / "opencode.json",
+             Path.cwd() / "opencode.json", Path.cwd() / ".opencode" / "opencode.json"]
+    for f in files:
+        d = _read_json_loose(f)
+        if not isinstance(d, dict):
+            continue
+        for key in ("provider", "providers"):
+            v = d.get(key)
+            if isinstance(v, dict):
+                ids.update(k for k in v.keys() if k)
+    _OP_PROVIDERS = ids
+    return ids
+
+
+def route_of(role_cfg: dict) -> str:
+    """Маршрут роли: 'opencode' (через opencode CLI, ключи берёт opencode) или 'direct' (HTTP к base_url)."""
+    r = str((role_cfg or {}).get("route") or "").strip().lower()
+    if r in ("opencode", "direct"):
+        return r
+    m = str((role_cfg or {}).get("model") or "")
+    head = m.split("/", 1)[0] if "/" in m else ""
+    if head and head in opencode_provider_ids():
+        return "opencode"
+    return "direct"
 
 
 def load_config() -> None:
@@ -96,6 +196,10 @@ def load_config() -> None:
     else:
         CFG_SOURCES["user_config"] = "не найден (используются дефолты)"
     CFG = deep_merge(DEFAULT_CONFIG, user)
+    opts, opts_src = opencode_options()
+    if opts:
+        CFG_SOURCES["opencode_options"] = opts_src
+        CFG = deep_merge(CFG, opts)
 
 
 # ---------------------------------------------------------------- utilities
@@ -150,6 +254,192 @@ def extract_json(text: str):
             except Exception:
                 pass
     raise ValueError("модель вернула не-JSON: " + text[:200].replace("\n", " "))
+
+
+# ---------------------------------------------------------------- opencode route
+
+def agent_name(role: str) -> str:
+    return AGENT_PREFIX + role
+
+
+def _agent_entries(roles=None) -> dict:
+    """{role: (role_cfg, system_prompt)} для opencode-ролей (по умолчанию все настроенные)."""
+    systems = {"planner": PLANNER_SYSTEM, "judge": JUDGE_SYSTEM, "reporter": REPORTER_SYSTEM}
+    entries = {}
+    for role in (roles or ROLE_NAMES):
+        rc = CFG.get(role) or {}
+        if rc.get("model") and route_of(rc) == "opencode":
+            entries[role] = (rc, systems.get(role, ""))
+    return entries
+
+
+def ensure_agent_file(run_dir: Path, entries: dict) -> bool:
+    """Пишет <run_dir>/opencode.json с агентами ролей opencode-маршрута.
+
+    entries: {role: (role_cfg, system_prompt)}. Агент несёт модель, temperature,
+    system-промпт и запрет инструментов (слепота судьи, чистое завершение).
+    Файл pipeline-управляемый; "plugins": [] отключает чужие хуки в сессиях
+    ролей. Идемпотентно: при неизменном контенте не перезаписывает (частая
+    перезапись перед вызовом гонится с вотчером конфига фонового сервиса —
+    тот успевает прочитать старую версию и агент «не найден»). Возвращает
+    True, если файл изменился.
+    """
+    agents = {}
+    for role, (rc, system) in entries.items():
+        if route_of(rc) != "opencode":
+            continue
+        a: dict = {
+            "mode": "all",
+            "hidden": True,
+            "model": rc["model"],
+            "steps": 1,
+            "tools": {"*": False},
+            "permission": {"*": "deny"},
+        }
+        if rc.get("variant"):
+            a["variant"] = rc["variant"]
+        t = rc.get("temperature")
+        if t is not None:
+            a["temperature"] = t
+        if system:
+            a["prompt"] = system
+        agents[agent_name(role)] = a
+    if not agents:
+        return False
+    cfg = {"$schema": "https://opencode.ai/config.json", "agent": agents, "plugins": []}
+    body = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+    p = run_dir / "opencode.json"
+    try:
+        if p.read_text(encoding="utf-8-sig") == body:
+            return False
+    except OSError:
+        pass
+    p.write_text(body, encoding="utf-8")
+    return True
+
+
+def _roles_sandbox(study: Path) -> Path:
+    """Каталог-песочница для вызовов opencode-ролей: вне дерева проекта.
+
+    opencode собирает AGENTS.md/instructions вверх по дереву от cwd — в песочнице
+    (temp, путь детерминирован от абс-пути исследования) контекста проекта нет,
+    и каждый вызов роли не тащит тысячи лишних input-токенов. Файлы исследования
+    при этом остаются в своём каталоге: песочница нужна только как cwd прогона
+    (там лежит opencode.json с агентами).
+    """
+    h = hashlib.sha1(str(study.resolve()).encode("utf-8")).hexdigest()[:10]
+    sb = Path(tempfile.gettempdir()) / f"orp-roles-{h}"
+    sb.mkdir(parents=True, exist_ok=True)
+    agents_md = sb / "AGENTS.md"
+    if not agents_md.exists():
+        agents_md.write_text(
+            "# opencode-research-pipeline: изолированная песочница ролей.\n"
+            "Контекст проекта пользователя сюда сознательно не подключён.\n",
+            encoding="utf-8")
+    return sb
+
+
+def sync_agents(run_dir: Path, roles=None) -> None:
+    """Полный набор агентов в конфиг песочницы; после изменения — пауза на вотчер."""
+    sb = _roles_sandbox(run_dir)
+    if ensure_agent_file(sb, _agent_entries(roles)):
+        log(f"агенты ролей записаны в {sb / 'opencode.json'}")
+        time.sleep(1.5)  # вотчер фонового сервиса opencode не мгновенный
+
+
+def _which_opencode() -> str:
+    exe = shutil.which("opencode")
+    if not exe:
+        sys.exit("opencode CLI не найден в PATH — маршрут 'opencode' недоступен "
+                 "(или задайте роли route=direct)")
+    return exe
+
+
+def _run_opencode(args_prefix: list, user: str, run_dir: Path, timeout: int) -> str:
+    exe = _which_opencode()
+    cmd = list(args_prefix)
+    if exe.lower().endswith((".cmd", ".bat")):
+        cmd = ["cmd", "/c", exe] + cmd
+    else:
+        cmd = [exe] + cmd
+    cmd.append(user)
+    try:
+        p = subprocess.run(cmd, cwd=str(run_dir), capture_output=True, timeout=timeout,
+                           encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"opencode run превысил таймаут {timeout} с")
+    if (p.stdout or "").strip():
+        return p.stdout
+    raise RuntimeError(f"opencode run упал (exit {p.returncode}): "
+                       f"{(p.stderr or p.stdout or '')[-300:]}")
+
+
+def _chat_opencode(rc: dict, messages: list, *, role: str, run_dir: Path,
+                   title: str = "", timeout: int = 300) -> dict:
+    """Вызов роли через opencode CLI. Системный промпт/temperature несёт агент
+    (см. ensure_agent_file); здесь только пользовательский текст."""
+    user = "\n\n".join(m.get("content") or "" for m in messages if m.get("role") == "user")
+    if len(user) > 28000:
+        raise RuntimeError("промпт >28k знаков не влезает в argv Windows — "
+                           "используйте прямой маршрут (route=direct)")
+    ref = str(rc["model"])
+    if rc.get("variant"):
+        ref += "#" + str(rc["variant"])
+    args = ["run", "--agent", agent_name(role), "--format", "json", "--archived",
+            "--model", ref]
+    if title:
+        args += ["--title", title]
+    out = _run_opencode(args, user, run_dir, timeout)
+    text, tin, tout, treason, cost_usd = "", 0, 0, 0, 0.0
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except Exception:
+            continue
+        part = ev.get("part") or {}
+        if ev.get("type") == "text" and isinstance(part.get("text"), str):
+            text += part["text"]
+        elif ev.get("type") == "step_finish":
+            tk = part.get("tokens") or {}
+            tin += int(tk.get("input") or 0)
+            tout += int(tk.get("output") or 0)
+            treason += int(tk.get("reasoning") or 0)
+            try:
+                cost_usd += float(part.get("cost") or 0)
+            except (TypeError, ValueError):
+                pass
+    if not text.strip():
+        raise RuntimeError("opencode run не вернул текст: " + out[-200:])
+    usage = {"prompt_tokens": tin, "completion_tokens": tout,
+             "completion_tokens_details": {"reasoning_tokens": treason}}
+    return {"text": text, "reasoning": "", "reasoning_len": treason,
+            "usage": usage, "latency_ms": 0, "model": ref, "cost_usd": round(cost_usd, 6)}
+
+
+def chat_role(role: str, rc: dict, messages: list, *, run_dir: Path | None = None,
+              system: str = "", title: str = "", timeout: int = 300):
+    """Единая точка вызова роли: opencode CLI или прямой HTTP к base_url."""
+    if route_of(rc) == "opencode":
+        if run_dir is None:
+            raise RuntimeError(f"роли {role} (route=opencode) нужен каталог run_dir")
+        # полный набор агентов, но вызываемая роль — с фактическими параметрами
+        # (state.json может отличаться от CFG после CLI-флагов init);
+        # вызов идёт из песочницы вне дерева проекта (без AGENTS.md проекта)
+        entries = _agent_entries()
+        entries[role] = (rc, system)
+        sb = _roles_sandbox(run_dir)
+        if ensure_agent_file(sb, entries):
+            time.sleep(1.5)  # вотчер фонового сервиса opencode не мгновенный
+        return _chat_opencode(rc, messages, role=role, run_dir=sb,
+                              title=title, timeout=timeout)
+    key = resolve_key()
+    return chat(key, rc["model"], messages,
+                temperature=rc.get("temperature"),
+                max_tokens=rc.get("max_tokens") or None,
+                timeout=timeout)
 
 
 # ---------------------------------------------------------------- key / api
@@ -334,48 +624,100 @@ def current_phase(study: Path, state: dict) -> str:
 # ---------------------------------------------------------------- commands
 
 def cmd_probe(args) -> None:
-    key = resolve_key()
-    key_src = resolve_key(with_source=True)[0]
     study = Path(args.study) if args.study else Path.cwd()
     study.mkdir(parents=True, exist_ok=True)
-    log(f"Ключ: {key_src}; базовый URL: {CFG['base_url']}")
+    routes = {r: route_of(CFG.get(r) or {})
+              for r in ROLE_NAMES if (CFG.get(r) or {}).get("model")}
+    log("Маршруты ролей: " + (", ".join(f"{r}={v}" for r, v in routes.items()) or "роли не настроены"))
+    need_direct = "direct" in routes.values()
 
-    models = api("/models", key).get("data", [])
-    ids = sorted(m.get("id", "") for m in models)
-    kimis = [i for i in ids if re.search(r"kimi|moonshot|k2\.|k3\.", i, re.I)]
-    log(f"Всего моделей: {len(ids)}")
-    log("Kimi/Moonshot id (кандидаты в судьи):")
-    for i in kimis:
-        log(f"  {i}")
-
-    base = [{"role": "user", "content": "У Маши было 3 яблока, одну она отдала. Сколько яблок осталось? Ответь одним числом."}]
-    variants = [
-        ("plain", {}),
-        ("thinking:{type:enabled}", {"thinking": {"type": "enabled"}}),
-        ("reasoning_effort:high", {"reasoning_effort": "high"}),
-        ("enable_thinking:true", {"enable_thinking": True}),
-    ]
-    results = {}
-    log("\nПроба режимов thinking на " + CFG["runner"]["model"] + ":")
-    for name, extra in variants:
+    key, key_src = "", None
+    thinking = {}
+    kimis: list = []
+    direct_probe: dict = {}
+    if need_direct:
         try:
-            r = chat(key, CFG["runner"]["model"], base, max_tokens=1500, extra=extra)
-            rt = (r["usage"].get("completion_tokens_details") or {}).get("reasoning_tokens")
-            results[name] = {
-                "ok": True, "reasoning_len": r["reasoning_len"],
-                "reasoning_tokens_api": rt, "completion_tokens": tok(r["usage"], "completion_tokens"),
-                "latency_ms": r["latency_ms"], "preview": r["text"][:60],
-                "cost_rub": round(cost_rub(CFG["prices"], CFG["runner"]["model"], r["usage"]), 4),
-            }
-        except urllib.error.HTTPError as e:
-            results[name] = {"ok": False, "error": f"HTTP {e.code}: {e.read()[:120].decode('utf-8', 'ignore')}"}
+            key = resolve_key()
+            key_src = resolve_key(with_source=True)[0]
+            log(f"Ключ: {key_src}; базовый URL: {CFG['base_url']}")
+            models = api("/models", key).get("data", [])
+            ids = sorted(m.get("id", "") for m in models)
+            kimis = [i for i in ids if re.search(r"kimi|moonshot|k2\.|k3\.", i, re.I)]
+            log(f"Всего моделей у провайдера: {len(ids)}")
+            log("Kimi/Moonshot id (кандидаты в судьи):")
+            for i in kimis:
+                log(f"  {i}")
+        except SystemExit as e:
+            direct_probe["key_error"] = str(e)[:160]
+            log(f"Ключ прямого маршрута недоступен: {str(e)[:120]} "
+                f"(прямые роли будут с ошибкой, opencode-роли проверятся)")
         except Exception as e:
-            results[name] = {"ok": False, "error": str(e)[:160]}
-        log(f"  {name}: {json.dumps(results[name], ensure_ascii=False)}")
+            direct_probe["catalog_error"] = str(e)[:160]
+            log(f"Каталог моделей прямого провайдера недоступен: {str(e)[:120]}")
+
+        if key:
+            base = [{"role": "user", "content": "У Маши было 3 яблока, одну она отдала. Сколько яблок осталось? Ответь одним числом."}]
+            variants = [
+                ("plain", {}),
+                ("thinking:{type:enabled}", {"thinking": {"type": "enabled"}}),
+                ("reasoning_effort:high", {"reasoning_effort": "high"}),
+                ("enable_thinking:true", {"enable_thinking": True}),
+            ]
+            log("\nПроба режимов thinking на " + CFG["runner"]["model"] + ":")
+            for name, extra in variants:
+                try:
+                    r = chat(key, CFG["runner"]["model"], base, max_tokens=1500, extra=extra)
+                    rt = (r["usage"].get("completion_tokens_details") or {}).get("reasoning_tokens")
+                    thinking[name] = {
+                        "ok": True, "reasoning_len": r["reasoning_len"],
+                        "reasoning_tokens_api": rt, "completion_tokens": tok(r["usage"], "completion_tokens"),
+                        "latency_ms": r["latency_ms"], "preview": r["text"][:60],
+                        "cost_rub": round(cost_rub(CFG["prices"], CFG["runner"]["model"], r["usage"]), 4),
+                    }
+                except urllib.error.HTTPError as e:
+                    thinking[name] = {"ok": False, "error": f"HTTP {e.code}: {e.read()[:120].decode('utf-8', 'ignore')}"}
+                except Exception as e:
+                    thinking[name] = {"ok": False, "error": str(e)[:160]}
+                log(f"  {name}: {json.dumps(thinking[name], ensure_ascii=False)}")
+    else:
+        log("Прямой маршрут не используется — ключ Caila не нужен.")
+
+    # Пинг каждой настроенной роли через её реальный маршрут (мелочь по деньгам).
+    ping_dir = study if args.study else Path(tempfile.mkdtemp(prefix="orp-probe-"))
+    roles_ping: dict = {}
+    log("\nПроверка ролей:")
+    for role in ROLE_NAMES:
+        rc = CFG.get(role) or {}
+        if not rc.get("model"):
+            continue
+        entry: dict = {"route": route_of(rc), "model": rc["model"]}
+        try:
+            r = chat_role(role, rc,
+                          [{"role": "user", "content": "Проверка связи. Ответь одним словом: pong"}],
+                          run_dir=ping_dir, title=f"orp probe {role}", timeout=120)
+            usage = r.get("usage") or {}
+            entry.update({
+                "ok": True, "latency_ms": r.get("latency_ms"),
+                "tokens_in": tok(usage, "prompt_tokens", "input_tokens"),
+                "tokens_out": answer_tokens(usage),
+                "cost_rub": round(cost_rub(CFG["prices"], rc["model"], usage), 6),
+                "preview": (r.get("text") or "")[:40],
+            })
+            if isinstance(r.get("cost_usd"), (int, float)) and r["cost_usd"]:
+                entry["cost_usd"] = r["cost_usd"]
+        except SystemExit as e:
+            entry.update({"ok": False, "error": str(e)[:160]})
+        except Exception as e:
+            entry.update({"ok": False, "error": str(e)[:160]})
+        roles_ping[role] = entry
+        mark = "OK" if entry.get("ok") else "ОШИБКА"
+        extra = entry.get("error") or f"{entry.get('tokens_in')}t/{entry.get('tokens_out')}t"
+        log(f"  {role} [{entry['route']} {entry['model']}]: {mark} {extra}")
 
     (study / "probe.json").write_text(
-        json.dumps({"ts": time.time(), "key_source": key_src, "base_url": CFG["base_url"],
-                    "kimi_ids": kimis, "thinking_probe": results},
+        json.dumps({"ts": time.time(), "key_source": key_src, "base_url": CFG.get("base_url"),
+                    "routes": routes, "roles": roles_ping, "direct_probe": direct_probe,
+                    "kimi_ids": kimis, "thinking_probe": thinking},
                    ensure_ascii=False, indent=2), encoding="utf-8")
     log(f"\nprobe.json записан в {study}")
     rec = [i for i in kimis if re.search(r"k3\.1.*pro", i, re.I) and not re.search(r"highspeed", i, re.I)]
@@ -389,6 +731,7 @@ def cmd_spec(args) -> None:
     spec_dst = study / "spec.md"
     if spec_dst.exists() and not args.force:
         sys.exit(f"{spec_dst} уже существует; для перезаписи добавьте --force")
+    sync_agents(study)
 
     brief = (args.brief or "").strip()
     if args.brief_file:
@@ -398,20 +741,19 @@ def cmd_spec(args) -> None:
 
     pcfg = CFG.get("planner") or {}
     if not pcfg.get("model"):
-        sys.exit("planner не настроен (planner.model в ~/.config/opencode/research-pipeline.json); "
+        sys.exit("planner не настроен (planner.model в ~/.config/opencode/research-pipeline.json "
+                 "или в блоке options плагина в opencode.json); "
                  "запустите /research-setup или напишите спеку вручную по references/templates.md")
 
-    key = resolve_key()
     study.mkdir(parents=True, exist_ok=True)
     mt = int(pcfg.get("max_tokens", 8000))
     info, text = {}, ""
     for attempt in (1, 2):
-        r = chat(key, pcfg["model"],
-                 [{"role": "system", "content": PLANNER_SYSTEM},
-                  {"role": "user",
-                   "content": f"Бриф задачи:\n\n{brief}\n\nКаталог исследования: {study}"}],
-                 temperature=pcfg.get("temperature", 0.4),
-                 max_tokens=mt)
+        r = chat_role("planner", pcfg,
+                      [{"role": "user",
+                        "content": f"Бриф задачи:\n\n{brief}\n\nКаталог исследования: {study}"}],
+                      run_dir=study, system=PLANNER_SYSTEM,
+                      title=f"orp {study.name} spec")
         usage = r.get("usage") or {}
         info = {
             "model": pcfg["model"],
@@ -464,48 +806,59 @@ def cmd_init(args) -> None:
     if args.judge_price:
         prices[judge_model] = [float(x) for x in args.judge_price.split(",")]
 
+    def snap_role(rcfg: dict, model: str, temperature, max_tokens=None) -> dict:
+        """Снапшот роли в state.json: параметры + маршрут (модель/temperature фиксируются)."""
+        out = {"model": model, "temperature": temperature}
+        if max_tokens:
+            out["max_tokens"] = max_tokens
+        # route/variant копируем только если модель не переопределена CLI-флагом:
+        # чужой model с чужим route = рассинхрон (bare id на opencode-агенте и т.п.)
+        if model == rcfg.get("model"):
+            for f in ("route", "variant"):
+                v = rcfg.get(f)
+                if v not in (None, ""):
+                    out[f] = v
+        return out
+
     state = {
         "slug": study.name,
         "created_ts": time.time(),
         "n": args.n or CFG["n"],
         "budget_rub": args.budget if args.budget is not None else CFG["budget_rub"],
-        "generator": {
-            "model": args.gen_model or CFG["generator"]["model"],
-            "temperature": args.gen_temperature if args.gen_temperature is not None else CFG["generator"]["temperature"],
-        },
-        "runner": {
-            "model": args.run_model or CFG["runner"]["model"],
-            "temperature": args.run_temperature if args.run_temperature is not None else CFG["runner"]["temperature"],
-            "max_tokens": args.run_max_tokens or CFG["runner"]["max_tokens"],
-        },
-        "judge": {
-            "model": judge_model,
-            "temperature": args.judge_temperature if args.judge_temperature is not None else CFG["judge"]["temperature"],
-            "max_tokens": args.judge_max_tokens or CFG["judge"]["max_tokens"],
-        },
-        "reporter": {
-            "model": args.reporter or CFG["reporter"]["model"],
-            "temperature": args.reporter_temperature if args.reporter_temperature is not None else CFG["reporter"]["temperature"],
-            "max_tokens": args.reporter_max_tokens or CFG["reporter"]["max_tokens"],
-        },
+        "generator": snap_role(CFG["generator"],
+                               args.gen_model or CFG["generator"]["model"],
+                               args.gen_temperature if args.gen_temperature is not None else CFG["generator"]["temperature"]),
+        "runner": snap_role(CFG["runner"],
+                            args.run_model or CFG["runner"]["model"],
+                            args.run_temperature if args.run_temperature is not None else CFG["runner"]["temperature"],
+                            args.run_max_tokens or CFG["runner"]["max_tokens"]),
+        "judge": snap_role(CFG["judge"], judge_model,
+                           args.judge_temperature if args.judge_temperature is not None else CFG["judge"]["temperature"],
+                           args.judge_max_tokens or CFG["judge"]["max_tokens"]),
+        "reporter": snap_role(CFG["reporter"],
+                              args.reporter or CFG["reporter"]["model"],
+                              args.reporter_temperature if args.reporter_temperature is not None else CFG["reporter"]["temperature"],
+                              args.reporter_max_tokens or CFG["reporter"]["max_tokens"]),
         "prices": prices,
         "max_attempts": args.max_attempts or CFG["max_attempts"],
         "checkpoint_every": args.checkpoint_every or CFG["checkpoint_every"],
         "spec_hash": hashlib.sha256(read_text(spec_dst).encode("utf-8")).hexdigest()[:16],
     }
     state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    sync_agents(study)
     log(f"Инициализировано {study}/ (state.json, spec.md, arms.json). "
-        f"Бюджет {state['budget_rub']} ₽, судья {judge_model or 'НЕ ЗАДАН'}")
+        f"Бюджет {state['budget_rub']} ₽, судья {judge_model or 'НЕ ЗАДАН'} "
+        f"(маршруты: runner={route_of(state['runner'])}, judge={route_of(state['judge'])})")
 
 
 def cmd_gen(args) -> None:
     study = Path(args.study)
     state = load_json(study / "state.json")
-    key = resolve_key()
     cases_path = study / "cases.jsonl"
     spec = read_text(study / "spec.md")
     gcfg = state["generator"]
     prices = state["prices"]
+    sync_agents(study)
     target = args.n or state.get("n_actual") or state["n"]
     have = load_jsonl(cases_path)
 
@@ -522,9 +875,9 @@ def cmd_gen(args) -> None:
         batches += 1
         m = min(10, target - len(cases))
         check_budget(state, total_spend(study) + gen_cost)
-        r = chat(key, gcfg["model"],
-                 [{"role": "user", "content": GEN_PROMPT.format(spec=spec, existing=existing_summary, m=m)}],
-                 temperature=gcfg["temperature"], max_tokens=6000)
+        r = chat_role("generator", gcfg,
+                      [{"role": "user", "content": GEN_PROMPT.format(spec=spec, existing=existing_summary, m=m)}],
+                      run_dir=study, title=f"orp {study.name} gen")
         gen_cost += cost_rub(prices, gcfg["model"], r["usage"])
         try:
             arr = extract_json(r["text"])
@@ -558,9 +911,9 @@ def cmd_gen(args) -> None:
         listing = "\n".join(
             f"{i + 1}. [{c['id']}] PROMPT: {c['prompt'][:600]}\n   ЭТАЛОН: {str(c['expected_answer'])[:80]}"
             for i, c in enumerate(cases))
-        r = chat(key, gcfg["model"],
-                 [{"role": "user", "content": REVIEW_PROMPT.format(spec=spec, cases=listing)}],
-                 temperature=0.1, max_tokens=3000)
+        r = chat_role("generator", gcfg,
+                      [{"role": "user", "content": REVIEW_PROMPT.format(spec=spec, cases=listing)}],
+                      run_dir=study, title=f"orp {study.name} review")
         gen_cost += cost_rub(prices, gcfg["model"], r["usage"])
         try:
             verdicts = {v.get("id"): v for v in extract_json(r["text"]) if isinstance(v, dict)}
@@ -596,24 +949,34 @@ def cmd_gen(args) -> None:
 def cmd_run(args) -> None:
     study = Path(args.study)
     state = load_json(study / "state.json")
-    key = resolve_key()
     cases = load_jsonl(study / "cases.jsonl")
     arms = load_json(study / "arms.json")
     runs_path = study / "runs.jsonl"
     rcfg = state["runner"]
     prices = state["prices"]
+    if route_of(rcfg) == "opencode" and any(a.get("params") for a in arms):
+        sys.exit("run: route=opencode не умеет передавать params рук (thinking-флаги и т.п.) "
+                 "— используйте прямой маршрут runner (route=direct) или рук без params; "
+                 "молчаливое отбрасывание параметров = невалидная серия")
+    sync_agents(study)
     done = {(r["case_id"], r["arm"]) for r in load_jsonl(runs_path)}
 
     planned = [(c, a) for c in cases for a in arms if (c["id"], a["id"]) not in done]
+    direct = route_of(rcfg) == "direct"
+    key = resolve_key() if direct else ""
     log(f"run: кейсов {len(cases)}, рук {len(arms)}, к выполнению {len(planned)} "
-        f"(модель {rcfg['model']}, t={rcfg['temperature']})")
+        f"(модель {rcfg['model']}, t={rcfg.get('temperature')}, маршрут {'direct' if direct else 'opencode'})")
     for i, (case, arm) in enumerate(planned, 1):
         spend = total_spend(study)
         check_budget(state, spend)
         try:
-            r = chat(key, rcfg["model"], [{"role": "user", "content": case["prompt"]}],
-                     temperature=rcfg["temperature"], max_tokens=rcfg["max_tokens"],
-                     extra=arm.get("params") or {})
+            if direct:
+                r = chat(key, rcfg["model"], [{"role": "user", "content": case["prompt"]}],
+                         temperature=rcfg["temperature"], max_tokens=rcfg["max_tokens"],
+                         extra=arm.get("params") or {})
+            else:
+                r = chat_role("runner", rcfg, [{"role": "user", "content": case["prompt"]}],
+                              run_dir=study, title=f"orp {study.name} run")
         except Exception as e:
             log(f"  [{i}/{len(planned)}] {case['id']}/{arm['id']}: ОШИБКА {str(e)[:120]} — пропуск")
             continue
@@ -637,7 +1000,6 @@ def cmd_run(args) -> None:
 def cmd_judge(args) -> None:
     study = Path(args.study)
     state = load_json(study / "state.json")
-    key = resolve_key()
     cases = {c["id"]: c for c in load_jsonl(study / "cases.jsonl")}
     runs = load_jsonl(study / "runs.jsonl")
     judge_path = study / "judge.jsonl"
@@ -646,10 +1008,14 @@ def cmd_judge(args) -> None:
     prices = state["prices"]
     if not jcfg.get("model"):
         sys.exit("Судья не задан (state.json -> judge.model). Перезапустите init с --judge.")
+    direct = route_of(jcfg) == "direct"
+    key = resolve_key() if direct else ""
+    sync_agents(study)
     done = {(j["case_id"], j["arm"]) for j in load_jsonl(judge_path) if j.get("verdict")}
 
     todo = [r for r in runs if (r["case_id"], r["arm"]) not in done]
-    log(f"judge: модель {jcfg['model']} (слепой), к оценке {len(todo)} из {len(runs)}")
+    log(f"judge: модель {jcfg['model']} (слепой, маршрут {'direct' if direct else 'opencode'}), "
+        f"к оценке {len(todo)} из {len(runs)}")
     for i, run in enumerate(todo, 1):
         case = cases.get(run["case_id"])
         if not case:
@@ -669,10 +1035,16 @@ def cmd_judge(args) -> None:
             attempts += 1
             check_budget(state, total_spend(study))
             try:
-                r = chat(key, jcfg["model"],
-                         [{"role": "system", "content": JUDGE_SYSTEM},
-                          {"role": "user", "content": user_prompt}],
-                         temperature=jcfg["temperature"], max_tokens=jcfg["max_tokens"])
+                if direct:
+                    r = chat(key, jcfg["model"],
+                             [{"role": "system", "content": JUDGE_SYSTEM},
+                              {"role": "user", "content": user_prompt}],
+                             temperature=jcfg["temperature"], max_tokens=jcfg["max_tokens"])
+                else:
+                    r = chat_role("judge", jcfg,
+                                  [{"role": "user", "content": user_prompt}],
+                                  run_dir=study, system=JUDGE_SYSTEM,
+                                  title=f"orp {study.name} judge")
             except Exception as e:
                 last_err = str(e)[:140]
                 continue
@@ -775,16 +1147,14 @@ def cmd_report(args) -> None:
         rep_reason = "нет вердиктов судьи"
     else:
         try:
-            key = resolve_key()
             mt = int(rcfg.get("max_tokens", 8000))
             for attempt in (1, 2):
-                r = chat(key, rcfg["model"],
-                         [{"role": "system", "content": REPORTER_SYSTEM},
-                          {"role": "user", "content": reporter_input(
-                              state, read_text(study / "spec.md"),
-                              load_json(study / "arms.json"), stats, judged)}],
-                         temperature=rcfg.get("temperature", 0.3),
-                         max_tokens=mt)
+                r = chat_role("reporter", rcfg,
+                              [{"role": "user", "content": reporter_input(
+                                  state, read_text(study / "spec.md"),
+                                  load_json(study / "arms.json"), stats, judged)}],
+                              run_dir=study, system=REPORTER_SYSTEM,
+                              title=f"orp {study.name} report")
                 usage = r.get("usage") or {}
                 rep_info = {
                     "model": rcfg["model"],
@@ -870,21 +1240,27 @@ def cmd_config(args) -> None:
     try:
         key_src = resolve_key(with_source=True)[0]
     except SystemExit:
-        key_src = "КЛЮЧ НЕ НАЙДЕН"
-    # дрифт: роли, которых нет в ФАЙЛЕ пользователя (подхвачен дефолт — стоит перенастроить)
-    user_cfg = {}
+        key_src = "КЛЮЧ НЕ НАЙДЕН (нужен только для прямого маршрута)"
+    opts_src = CFG_SOURCES.get("opencode_options")
+    # дрифт: роли, которых нет ни в legacy-файле, ни в блоке options плагина
+    configured: set = set()
     if CFG_SOURCES.get("user_config") == "loaded":
         try:
             user_cfg = load_json(USER_CONFIG_PATH)
+            configured |= {r for r in ROLE_NAMES
+                           if ((user_cfg.get(r) or {}).get("model") or "").strip()}
         except Exception:
-            user_cfg = {}
-    missing = [r for r in ("planner", "generator", "runner", "judge", "reporter")
-               if not ((user_cfg.get(r) or {}).get("model") or "").strip()]
+            pass
+    if opts_src:
+        configured |= {r for r in ROLE_NAMES if ((CFG.get(r) or {}).get("model") or "").strip()}
+    missing = [r for r in ROLE_NAMES if r not in configured]
     out = {
         "user_config_path": str(USER_CONFIG_PATH),
         "user_config": CFG_SOURCES.get("user_config"),
+        "opencode_options": opts_src or "не найден (можно задать роли в блоке options плагина)",
         "key_source": key_src,
-        "roles_not_in_user_config": missing,
+        "routes": {r: route_of(CFG.get(r) or {}) for r in ROLE_NAMES if (CFG.get(r) or {}).get("model")},
+        "roles_not_configured": missing,
         "effective": CFG,
     }
     if missing:
@@ -901,7 +1277,11 @@ def cmd_models(args) -> None:
         sys.exit(f"Не удалось получить каталог моделей ({CFG['base_url']}/models): {str(e)[:160]}")
     ids = sorted(m.get("id", "") for m in data if m.get("id"))
     log(json.dumps({"base_url": CFG["base_url"], "count": len(ids), "models": ids,
-                    "known_prices_rub": CFG["prices"]}, ensure_ascii=False, indent=1))
+                    "known_prices_rub": CFG["prices"],
+                    "opencode_providers": sorted(opencode_provider_ids()),
+                    "hint": "модели opencode (providerID/id) перечисляет инструмент research.models "
+                            "плагина — их можно ставить ролям с route=opencode"},
+                   ensure_ascii=False, indent=1))
 
 
 # ---------------------------------------------------------------- prompts

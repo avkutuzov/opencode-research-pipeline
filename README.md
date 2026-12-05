@@ -57,7 +57,7 @@ python install.py --dry-run  # план без изменений; --verify — 
 
 ```jsonc
 // opencode.json
-{ "plugins": [{ "package": "opencode-research-pipeline@^1.2.0" }] }
+{ "plugins": [{ "package": "opencode-research-pipeline@^1.3.0" }] }
 ```
 
 Выбор моделей ролей — команда **`/research-setup`** в opencode: для каждой роли
@@ -88,25 +88,64 @@ New-Item -ItemType Junction -Path "$env:USERPROFILE\.config\opencode\skills\rese
 
 1. **CLI-флаги** (`--judge`, `--budget`, …)
 2. **`state.json` исследования** — снапшот, записанный на фазе init
-3. **Пользовательский файл** (вне репозитория): `~/.config/opencode/research-pipeline.json`
-   (путь можно переопределить env `RESEARCH_PIPELINE_CONFIG`)
-4. **Встроенные дефолты** — см. `config/pipeline.example.json`
+3. **Блок `options` плагина в `opencode.json`** (проектный перекрывает глобальный) — рекомендуемое место:
+   роли с моделями из любых настроенных провайдеров opencode
+4. **`~/.config/opencode/research-pipeline.json`** — legacy-слой, путь можно переопределить
+   env `RESEARCH_PIPELINE_CONFIG`
+5. **Встроенные дефолты** — см. `config/pipeline.example.json`
 
 ```bash
-python skill/scripts/research.py config   # показать эффективный конфиг и источник ключа
+python skill/scripts/research.py config   # эффективный конфиг, маршруты ролей, источник ключа
 ```
 
-Настраиваются: модели и температуры ролей (generator/runner/judge/reporter), цены моделей
-(₽/1М токенов, input/output), base_url провайдера, бюджет по умолчанию, n,
-политика ретраев. Репортёр вызывается один раз на исследование после судьи и пишет
-итоговый раздел отчёта.
+### Модели ролей из разных провайдеров
+
+Каждой роли — своя модель, в том числе у **другого провайдера**. Формат — как в opencode:
+`providerID/modelID` — вызов идёт через opencode CLI (ключи берёт opencode, настраивать
+ничего больше не нужно); голый `id` без префикса провайдера — прямой HTTP к провайдеру
+конвейера (`base_url` + ключ, как работало раньше). Маршруты ролей можно смешивать,
+явный контроль — поле `route: "opencode" | "direct"` у роли.
+
+Блок в `opencode.json` (проектном или глобальном; полный пример — `config/opencode-options.example.json`):
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "opencode-research-pipeline",
+      "options": {
+        "generator": { "model": "caila/z-ai/glm-5.3-flash", "temperature": 0.9 },
+        "judge":     { "model": "aitunnel/kimi-k3.1-pro", "temperature": 0.1, "max_tokens": 3000 },
+        "prices":    { "aitunnel/kimi-k3.1-pro": [240, 1201] }
+      }
+    }
+  ]
+}
+```
+
+Механика маршрута opencode: скрипт пишет агентов `rp-<роль>` (модель, temperature,
+system-промпт, инструменты запрещены) в `opencode.json` изолированной песочницы
+в temp (детерминированной от пути исследования, вне дерева проекта) и вызывает
+`opencode run --agent rp-<роль> --format json`. Песочница нужна, чтобы AGENTS.md и
+инструкции проекта не въезжали в каждый вызов роли лишними input-токенами;
+temperature соблюдается строго (через агента), max_tokens — только как подсказка
+модели (жёсткого лимита у CLI нет). Руки с `params` (thinking-флаги и т.п.)
+требуют прямого маршрута runner — фаза run откажется молча терять параметры.
+
+Тот же выбор интерактивно делает мастер **`/research-setup`** (planner / generator /
+runner / judge / reporter — у каждой роли свой фильтр по двум каталогам: модели opencode
+и модели провайдера конвейера). Ключи API мастер не спрашивает никогда.
 
 ## Ключи (креды)
 
-Скрипт ищет ключ Caila в порядке: env `CAILA_API_KEY` → файл из конфига
-(`key_file`, по умолчанию `~/.config/caila/api-key.txt`) → auth-стор opencode
-(sqlite, read-only). **Ключ никогда не печатается, не пишется в артефакты и не
-коммитится.** Файлы ключей и пользовательский конфиг лежат вне репозитория.
+Маршрут **opencode** (`providerID/modelID`) ключей не касается вовсе: вызов роли — это
+`opencode run`, ключи берутся из настроек opencode.
+
+Прямой маршрут (голый `id`, HTTP к `base_url` провайдера конвейера) ищет ключ в порядке:
+env `CAILA_API_KEY` → файл из конфига (`key_file`, по умолчанию
+`~/.config/caila/api-key.txt`) → auth-стор opencode (sqlite, read-only).
+**Ключ никогда не печатается, не пишется в артефакты и не коммитится.** Файлы ключей
+и пользовательский конфиг лежат вне репозитория.
 
 ## Анти-биаз (зашит в методологию)
 
