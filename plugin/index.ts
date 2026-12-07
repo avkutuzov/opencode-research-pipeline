@@ -193,7 +193,7 @@ const ORCHESTRATOR_PROMPT = `Ты дирижёр конвейера research-pip
 
 ШАГ 1 - состояние. Вызови research.status (study - каталог исследования; если его ещё нет - предложи slug и создай). Прочитай ~/.config/opencode/research-pipeline.json и блок options плагина в opencode.json (он перекрывает) и покажи пользователю таблицу: роль -> модель -> маршрут -> цена; рядом - текущую модель сессии. Если роли не настроены - остановись и предложи /research-setup.
 
-ШАГ 2 - спека. Запусти research.phase (phase=spec, brief=суть задачи от пользователя) - черновик напишет роль planner. Если planner не настроен - предложи /research-setup или составь спеку сам по references/templates.md из скилла. БЕЗ явного аппрува человека фазы не запускать.
+ШАГ 2 - сценарий и спека. Определи сценарий исследования и передай kind в research.phase (phase=spec): compare (по умолчанию - сравнение рук/моделей на знаниевых задачах); audit - аудит с указанной пользователем целью (в brief - цель аудита и что за материалы проверяются); feature - задача-фича или доработка существующего проекта (в brief - стек/структура проекта, формулировка фичи); bugfix - исправление багов (в brief - симптомы, фрагменты кода, ожидаемое поведение). Для audit/feature/bugfix собери контекст проекта в brief: чтение файлов проекта допустимо (это сбор контекста, а не исследовательская работа) - в кейсы контекст попадёт фрагментами через генератора, исполнитель работает без инструментов. Затем запусти research.phase (phase=spec, brief, kind) - черновик напишет роль planner. Если planner не настроен - предложи /research-setup или составь спеку сам по references/templates.md из скилла. БЕЗ явного аппрува человека фазы не запускать.
 
 ШАГ 3 - фазы в порядке: spec (уже сделан в шаге 2) -> probe -> init -> gen -> run -> judge -> report.
 - probe/gen/run/judge/report - ТОЛЬКО инструментом research.phase (он зовёт роли-модели провайдера); init не делает вызовов моделей - запусти scripts/research.py init из скилла.
@@ -242,6 +242,12 @@ export default Plugin.define({
             },
             study: { type: "string", description: "Каталог исследования" },
             brief: { type: "string", description: "Для phase=spec: бриф задачи (цель, руки, ожидания)" },
+            kind: {
+              type: "string",
+              enum: ["compare", "audit", "feature", "bugfix"],
+              description:
+                "Для phase=spec: сценарий исследования. compare — сравнение рук/моделей на знаниевых задачах (по умолчанию); audit — аудит с указанием цели (в brief — цель аудита и материалы); feature — задача-фича/доработка существующего проекта (в brief — контекст проекта и формулировка фичи); bugfix — исправление багов (в brief — симптомы, код, ожидаемое поведение)",
+            },
             force: {
               type: "boolean",
               description: "Для phase=spec: перезаписать существующий spec.md",
@@ -253,10 +259,11 @@ export default Plugin.define({
         },
         options: { namespace: "research", codemode: true },
         execute: async (input, context) => {
-          const { phase, study, brief, force } = input as {
+          const { phase, study, brief, kind, force } = input as {
             phase: string
             study: string
             brief?: string
+            kind?: string
             force?: boolean
             dir?: string
           }
@@ -271,6 +278,7 @@ export default Plugin.define({
               }
             }
             args.push("--brief", brief)
+            if (kind && kind !== "compare") args.push("--kind", kind)
             if (force) args.push("--force")
           }
           const out = await execPy(script, args, dir, context?.signal)
@@ -407,7 +415,7 @@ export default Plugin.define({
       editor.add({
         name: "research",
         description:
-          "Провести исследование строго через конвейер research-pipeline: фазы через research.phase, роли-модели из конфига (спека с аппрувом, потом probe -> init -> gen -> run -> judge -> report)",
+          "Провести исследование строго через конвейер research-pipeline: фазы через research.phase, роли-модели из конфига (спека с аппрувом, потом probe -> init -> gen -> run -> judge -> report). Сценарии (kind в phase=spec): compare - сравнение рук/моделей, audit - аудит с целью, feature - фича/доработка проекта, bugfix - исправление багов",
         execute: async ({ sessionID, prompt, delivery }) => {
           const extra = prompt?.text?.trim()
           await ctx.session.prompt({

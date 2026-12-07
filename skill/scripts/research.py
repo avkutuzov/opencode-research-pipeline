@@ -571,8 +571,18 @@ def api(path: str, key: str, payload=None, timeout: int = 300):
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
         method="POST" if payload is not None else "GET",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        # тело ошибки нужно в логах: провайдеры отдают 400/429 с объяснением в теле,
+        # а биллинг может списывать даже за неудачный вызов
+        body = ""
+        try:
+            body = (e.read() or b"").decode("utf-8", "replace")[:300]
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {e.code} от провайдера: {body or '(пустое тело ответа)'}") from None
 
 
 def chat(key: str, model: str, messages: list, *, temperature=None, max_tokens=None,
@@ -797,12 +807,14 @@ def cmd_spec(args) -> None:
                  "запустите /research-setup или напишите спеку вручную по references/templates.md")
 
     study.mkdir(parents=True, exist_ok=True)
+    kind = resolve_kind(args.kind)
     mt = int(pcfg.get("max_tokens", 8000))
     info, text = {}, ""
     for attempt in (1, 2):
         r = chat_role("planner", pcfg,
                       [{"role": "user",
-                        "content": f"Бриф задачи:\n\n{brief}\n\nКаталог исследования: {study}"}],
+                        "content": f"Бриф задачи:\n\n{brief}\n\nКаталог исследования: {study}"
+                                   + (KINDS[kind]["planner"] or "")}],
                       run_dir=study, system=PLANNER_SYSTEM,
                       title=f"orp {study.name} spec")
         usage = r.get("usage") or {}
@@ -820,7 +832,7 @@ def cmd_spec(args) -> None:
             break
         mt = min(12000, mt * 2)  # reasoning-модель могла израсходовать лимит на размышления
     (study / "spec.json").write_text(json.dumps(
-        {"ts": time.time(), "used": bool(text), **info},
+        {"ts": time.time(), "kind": kind, "used": bool(text), **info},
         ensure_ascii=False, indent=2), encoding="utf-8")
     if not text:
         sys.exit("планер вернул пустой ответ (reasoning съел max_tokens?) — "
@@ -829,7 +841,7 @@ def cmd_spec(args) -> None:
         text = f"# Спека: {study.name}\n\n" + text
     spec_dst.write_text(text + "\n", encoding="utf-8")
     log(f"planner: черновик спеки в {spec_dst} ({info['model']}, "
-        f"{info['tokens_in']}/{info['tokens_out']}t, {info['cost_rub']} ₽)")
+        f"{info['tokens_in']}/{info['tokens_out']}t, {info['cost_rub']} ₽; сценарий {kind})")
     log("ДАЛЬШЕ: спека требует АППРУВА ЧЕЛОВЕКА до init/gen — проверьте arms, "
         "рубрику судьи, n и бюджет; затем init -> probe -> gen -> run -> judge -> report.")
 
@@ -847,6 +859,10 @@ def cmd_init(args) -> None:
     spec_dst = study / "spec.md"
     if spec_src.resolve() != spec_dst.resolve():
         spec_dst.write_text(read_text(spec_src), encoding="utf-8")
+
+    # сценарий: явный --kind > spec.json (от фазы spec) > compare
+    spec_meta = load_json(study / "spec.json") if (study / "spec.json").exists() else {}
+    kind = resolve_kind(args.kind or str(spec_meta.get("kind") or ""))
 
     arms_src = Path(args.arms)
     arms = load_json(arms_src) if arms_src.exists() else sys.exit(f"arms не найден: {arms_src}")
@@ -873,6 +889,7 @@ def cmd_init(args) -> None:
 
     state = {
         "slug": study.name,
+        "kind": kind,
         "created_ts": time.time(),
         "n": args.n or CFG["n"],
         "budget_rub": args.budget if args.budget is not None else CFG["budget_rub"],
@@ -897,7 +914,7 @@ def cmd_init(args) -> None:
     }
     state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
     sync_agents(study)
-    log(f"Инициализировано {study}/ (state.json, spec.md, arms.json). "
+    log(f"Инициализировано {study}/ (state.json, spec.md, arms.json; сценарий {kind}). "
         f"Бюджет {state['budget_rub']} ₽, судья {judge_model or 'НЕ ЗАДАН'} "
         f"(маршруты: runner={route_of(state['runner'])}, judge={route_of(state['judge'])})")
 
@@ -907,6 +924,7 @@ def cmd_gen(args) -> None:
     state = load_json(study / "state.json")
     cases_path = study / "cases.jsonl"
     spec = read_text(study / "spec.md")
+    kind = state.get("kind", "compare")
     gcfg = state["generator"]
     prices = state["prices"]
     sync_agents(study)
@@ -927,7 +945,9 @@ def cmd_gen(args) -> None:
         m = min(10, target - len(cases))
         check_budget(state, total_spend(study) + gen_cost)
         r = chat_role("generator", gcfg,
-                      [{"role": "user", "content": GEN_PROMPT.format(spec=spec, existing=existing_summary, m=m)}],
+                      [{"role": "user",
+                        "content": GEN_PROMPT.format(spec=spec, existing=existing_summary, m=m)
+                                   + KINDS.get(kind, {}).get("gen", "")}],
                       run_dir=study, title=f"orp {study.name} gen")
         gen_cost += cost_rub(prices, gcfg["model"], r["usage"])
         try:
@@ -963,7 +983,9 @@ def cmd_gen(args) -> None:
             f"{i + 1}. [{c['id']}] PROMPT: {c['prompt'][:600]}\n   ЭТАЛОН: {str(c['expected_answer'])[:80]}"
             for i, c in enumerate(cases))
         r = chat_role("generator", gcfg,
-                      [{"role": "user", "content": REVIEW_PROMPT.format(spec=spec, cases=listing)}],
+                      [{"role": "user",
+                        "content": REVIEW_PROMPT.format(spec=spec, cases=listing)
+                                   + KINDS.get(kind, {}).get("review", "")}],
                       run_dir=study, title=f"orp {study.name} review")
         gen_cost += cost_rub(prices, gcfg["model"], r["usage"])
         try:
@@ -1070,12 +1092,14 @@ def cmd_judge(args) -> None:
         if not case:
             log(f"  [{i}/{len(todo)}] нет кейса {run['case_id']} — пропуск")
             continue
+        kind_add = KINDS.get(state.get("kind", "compare"), {}).get("judge", "")
         user_prompt = (
             f"ЗАДАЧА:\n{case['prompt']}\n\n"
             f"ЭТАЛОННЫЙ ОТВЕТ (для сверки): {case['expected_answer']}\n\n"
             f"ОТВЕТ ИСПЫТУЕМОЙ МОДЕЛИ:\n{run['answer']}\n\n"
             f"РУБРИКА:\n{json.dumps(rubric, ensure_ascii=False, indent=1)}\n\n"
-            "Верни СТРОГО JSON: "
+            + (kind_add + "\n\n" if kind_add else "")
+            + "Верни СТРОГО JSON: "
             '{"correct": true|false, "format": true|false, "quality": 0|1|2, '
             '"issues": ["..."], "evidence": "краткое обоснование по пунктам рубрики"}'
         )
@@ -1095,7 +1119,8 @@ def cmd_judge(args) -> None:
                                   run_dir=study, system=JUDGE_SYSTEM,
                                   title=f"orp {study.name} judge")
             except Exception as e:
-                last_err = str(e)[:140]
+                last_err = str(e)[:200]
+                time.sleep(2)  # провайдер может отдавать транзиентные 4xx/5xx; ретрай-шторм без паузы жжёт бюджет
                 continue
             usage = r["usage"]
             try:
@@ -1261,6 +1286,7 @@ def cmd_status(args) -> None:
     spend = total_spend(study)
     info = {
         "study": str(study), "phase": current_phase(study, state),
+        "kind": state.get("kind", "compare"),
         "cases": len(cases), "target": state.get("n_actual") or state.get("n"),
         "runs_per_arm": per_arm_runs,
         "judged_per_arm": {a: sum(1 for j in judged if j["arm"] == a) for a in arms},
@@ -1276,7 +1302,7 @@ def cmd_status(args) -> None:
         log(json.dumps(info, ensure_ascii=False, indent=1))
     else:
         log(f"Исследование: {info['study']}")
-        log(f"Фаза: {info['phase']}")
+        log(f"Фаза: {info['phase']}; сценарий: {info['kind']}")
         log(f"Кейсы: {info['cases']} (цель {info['target']}); прогоны: {per_arm_runs}; "
             f"оценено: {info['judged_per_arm']}; pass-rate: {per_arm_pass}")
         log(f"Судья-сбои: {info['judge_failures']}; бюджет: {info['spend_rub']} / "
@@ -1419,6 +1445,105 @@ def reporter_input(state: dict, spec: str, arms_def: list, stats: dict, judged: 
     )
 
 
+# ---------------------------------------------------------------- сценарии (kind)
+# Сценарий задаётся при spec (--kind), сохраняется в spec.json и state.json (при init)
+# и добавляет адресные аддендумы к промптам планера, генератора, контролёра и судьи.
+# Кейсы во всех сценариях самодостаточны: контекст проекта подаётся фрагментами в условии,
+# исполнитель работает без инструментов; слепота судьи не нарушается.
+
+KINDS = {
+    "compare": {  # базовый: сравнение рук/моделей на знаниевых задачах
+        "planner": "",
+        "gen": "",
+        "review": "",
+        "judge": "",
+    },
+    "audit": {  # аудит с указанием цели
+        "planner": (
+            "\n\nСЦЕНАРИЙ: аудит с указанием цели. Дополнительно зафиксируй в спеке:\n"
+            "- Цель аудита: что именно проверяется (безопасность, корректность, качество кода/текста, соответствие требованиям);\n"
+            "- Материалы аудита: что входит в условие кейса (фрагмент кода/документа/плана — целиком в условии, исполнитель работает без инструментов);\n"
+            "- Эталонные находки: known-issue список для каждого кейса; expected_answer = перечень эталонных находок;\n"
+            "- Рубрика: полнота обнаружения эталонных находок + отсутствие ложных срабатываний + приоритизация."
+        ),
+        "gen": (
+            "\n\nСЦЕНАРИЙ: аудит с указанием цели. Каждый кейс — аудиторская задача: в prompt входят материалы "
+            "(фрагмент кода/документа/плана с ЗАРАНЕЕ ЗАЛОЖЕННЫМИ конкретными дефектами, находки однозначно выводимы) "
+            "и явная цель аудита. expected_answer = эталонный перечень находок (короткие проверяемые формулировки). "
+            "Правило «не требуются код» не применяется: материалы в условии обязательны; интернет и внешние данные по-прежнему не нужны."
+        ),
+        "review": (
+            "\n\nСЦЕНАРИЙ: аудит. Дополнительно проверь: в кейсе есть и материалы, и явная цель аудита; "
+            "в материалы заложены конкретные проверяемые дефекты; expected_answer — перечень находок, "
+            "однозначно выводимых из материалов, без домысливания."
+        ),
+        "judge": (
+            "\n\nСЦЕНАРИЙ: аудит с целью. «correct» = все эталонные находки обнаружены (перефразировки допустимы); "
+            "пропуск хотя бы одной эталонной находки = correct=false. Ложные срабатывания отмечай в issues и снижай quality. "
+            "Оценивай качество приоритизации находок."
+        ),
+    },
+    "feature": {  # задача-фича / доработка существующего проекта
+        "planner": (
+            "\n\nСЦЕНАРИЙ: задача-фича / доработка существующего проекта. Дополнительно зафиксируй в спеке:\n"
+            "- Контекст проекта: стек/структура и ФРАГМЕНТЫ существующего кода (вставляются целиком в условия кейсов);\n"
+            "- Формулировка фичи: что должно появиться/измениться, ограничения совместимости со стилем и интерфейсами существующего кода;\n"
+            "- Эталонный ответ: ключевые элементы верного решения (подход, функции/сигнатуры, обработка граничных случаев);\n"
+            "- Рубрика: корректность подхода, согласованность с существующим кодом, полнота решения.\n"
+            "Если применимо, зафиксируй базовую линию: как задача ведёт себя без фичи."
+        ),
+        "gen": (
+            "\n\nСЦЕНАРИЙ: задача-фича. Каждый кейс — самодостаточная задача доработки: в prompt входят фрагменты "
+            "существующего кода (реалистичный мини-проект) и однозначное описание требуемой фичи/изменения. "
+            "expected_answer = перечень ключевых элементов верного решения (короткие проверяемые пункты). "
+            "Правило «не требуются код» не применяется: код в условии обязателен; задача решается без инструментов и интернета."
+        ),
+        "review": (
+            "\n\nСЦЕНАРИЙ: фича/доработка. Дополнительно проверь: в кейсе есть фрагменты существующего кода и "
+            "однозначное описание фичи; условия достаточно для решения без угадываний; "
+            "expected_answer — проверяемые ключевые пункты решения, согласованные с кодом из условия."
+        ),
+        "judge": (
+            "\n\nСЦЕНАРИЙ: фича/доработка. «correct» = решение покрывает все эталонные ключевые пункты и согласуется "
+            "с существующим кодом из условия (стиль, интерфейсы, граничные случаи). "
+            "Расхождения с существующим кодом и пропущенные граничные случаи — в issues и минус quality."
+        ),
+    },
+    "bugfix": {  # исправление багов
+        "planner": (
+            "\n\nСЦЕНАРИЙ: исправление багов. Дополнительно зафиксируй в спеке:\n"
+            "- Типы багов: логические ошибки, краевые случаи, регрессии, несоответствие спецификации;\n"
+            "- Формат кейса: симптом (что наблюдается) + код с дефектом + ожидаемое поведение; воспроизводимость строго из условия;\n"
+            "- Эталонный ответ: первопричина + суть исправления;\n"
+            "- Рубрика: верная первопричина, корректность фикса, отсутствие регрессий; фикс «в лоб» (заметание симптома) = неверный."
+        ),
+        "gen": (
+            "\n\nСЦЕНАРИЙ: багфикс. Каждый кейс — самодостаточный баг-репорт: в prompt входят код с дефектом, "
+            "симптом (неверный вывод/ошибка) и ожидаемое поведение; дефект однозначно диагностируем из условия "
+            "(нет двух равновероятных причин). expected_answer = «первопричина: ...; фикс: ...» кратко. "
+            "Варьируй типы багов: логическая ошибка, краевой случай, регрессия, несоответствие спецификации. "
+            "Правило «не требуются код» не применяется: код в условии обязателен."
+        ),
+        "review": (
+            "\n\nСЦЕНАРИЙ: багфикс. Дополнительно проверь: в кейсе есть код с дефектом, симптом и ожидаемое поведение; "
+            "дефект однозначно диагностируем из условия; expected_answer называет первопричину и суть исправления."
+        ),
+        "judge": (
+            "\n\nСЦЕНАРИЙ: багфикс. «correct» = верно названа первопричина И корректно описано исправление. "
+            "Исправление, лишь устраняющее симптом без устранения причины = correct=false с пометкой в issues. "
+            "За отсутствие анализа регрессий — минус quality."
+        ),
+    },
+}
+
+
+def resolve_kind(value: str) -> str:
+    k = (value or "compare").strip() or "compare"
+    if k not in KINDS:
+        sys.exit(f"неизвестный сценарий '{k}'; допустимы: {', '.join(KINDS)}")
+    return k
+
+
 # ---------------------------------------------------------------- cli
 
 def main() -> None:
@@ -1431,6 +1556,8 @@ def main() -> None:
     p.add_argument("--study", required=True)
     p.add_argument("--brief", default="", help="бриф задачи текстом")
     p.add_argument("--brief-file", default="", help="бриф задачи из файла (utf-8)")
+    p.add_argument("--kind", default="compare", choices=sorted(KINDS),
+                   help="сценарий: compare | audit | feature | bugfix")
     p.add_argument("--force", action="store_true", help="перезаписать существующий spec.md")
     p.set_defaults(fn=cmd_spec)
 
@@ -1441,6 +1568,8 @@ def main() -> None:
     p = sub.add_parser("init", help="создать исследование из спеки")
     p.add_argument("--study", required=True)
     p.add_argument("--spec", required=True)
+    p.add_argument("--kind", default="",
+                   help="сценарий (compare|audit|feature|bugfix); по умолчанию — из spec.json или compare")
     p.add_argument("--arms", required=True)
     p.add_argument("--n", type=int, default=0)
     p.add_argument("--budget", type=float, default=None)
